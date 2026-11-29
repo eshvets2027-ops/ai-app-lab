@@ -24,13 +24,21 @@
   відхилено з іншої причини) і чи рахувати запити, які провалилися.
 """
 
+
 import os
+import threading
+from collections import deque
+from time import monotonic
 
 from dotenv import load_dotenv
 
 load_dotenv()
 
 PER_MINUTE = int(os.getenv("RATE_LIMIT_PER_MINUTE", "10"))
+WINDOW_SECONDS = 60.0
+
+_lock = threading.Lock()
+_windows: dict[str, deque[float]] = {}
 
 
 class RateLimited(Exception):
@@ -49,6 +57,29 @@ def settings() -> dict:
 def acquire(client: str) -> None:
     """Зарахувати одне звертання клієнта або підняти `RateLimited`.
 
-    Викликається веб-рівнем перед створенням кожної чернетки.
+    Використовується ковзне вікно довжиною 60 с для кожного `client`, що дає
+    точний `retry_after` до моменту, коли найдавніший запис вийде за межі вікна.
     """
-    raise NotImplementedError("acquire ще не реалізовано")
+    key = (client or "anonymous").strip() or "anonymous"
+    limit = PER_MINUTE
+    if limit <= 0:
+        raise RateLimited(WINDOW_SECONDS)
+
+    now = monotonic()
+    cutoff = now - WINDOW_SECONDS
+
+    with _lock:
+        if len(_windows) > 1000:
+            stale = [k for k, q in _windows.items() if not q or q[-1] <= cutoff]
+            for k in stale:
+                del _windows[k]
+
+        q = _windows.setdefault(key, deque())
+        while q and q[0] <= cutoff:
+            q.popleft()
+
+        if len(q) >= limit:
+            retry_after = max(0.1, (q[0] + WINDOW_SECONDS) - now)
+            raise RateLimited(round(retry_after, 2))
+
+        q.append(now)

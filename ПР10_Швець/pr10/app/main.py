@@ -13,32 +13,98 @@
 Далі відкрийте http://127.0.0.1:8000
 """
 
+
 import json
+import logging
+import math
+import uuid
 from dataclasses import asdict
 from pathlib import Path
 from typing import Iterator
 
 from fastapi import FastAPI, Request
-from fastapi.responses import HTMLResponse, StreamingResponse
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel
 
 from . import gateway, jobs, limits, samples
 
-app = FastAPI(title="Помічник оператора — ПР10")
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+)
+logger = logging.getLogger("pr10.web")
 
+app = FastAPI(title="Помічник оператора — ПР10")
 INDEX_PAGE = Path(__file__).parent / "templates" / "index.html"
 
 
-class DraftIn(BaseModel):
-    """Замовлення чернетки зі сторінки.
+class AppError(Exception):
+    """Контрольована HTTP-помилка в єдиному форматі JSON."""
 
-    `request_id` — яке звернення зі зразків. `client` — ідентифікатор
-    клієнта сторінки для обмеження частоти; у справжньому застосунку
-    його взяв би із сесії веб-рівень, а не сторінка.
-    """
+    def __init__(
+        self,
+        status_code: int,
+        kind: str,
+        message: str,
+        headers: dict[str, str] | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.kind = kind
+        self.message = message
+        self.headers = headers or {}
+
+
+class DraftIn(BaseModel):
+    """Замовлення чернетки зі сторінки."""
 
     request_id: str
     client: str = "anonymous"
+
+
+def _req_id(request: Request) -> str:
+    return getattr(request.state, "request_id", None) or uuid.uuid4().hex[:8]
+
+
+def _error_payload(kind: str, message: str, request_id: str) -> dict:
+    return {"error": {"kind": kind, "message": message, "request_id": request_id}}
+
+
+@app.middleware("http")
+async def attach_request_id(request: Request, call_next):
+    req_id = (request.headers.get("X-Request-ID") or "").strip() or uuid.uuid4().hex[:8]
+    request.state.request_id = req_id
+    response = await call_next(request)
+    response.headers["X-Request-ID"] = req_id
+    return response
+
+
+@app.exception_handler(AppError)
+async def handle_app_error(request: Request, exc: AppError) -> JSONResponse:
+    return JSONResponse(
+        status_code=exc.status_code,
+        content=_error_payload(exc.kind, exc.message, _req_id(request)),
+        headers=exc.headers,
+    )
+
+
+@app.exception_handler(RequestValidationError)
+async def handle_validation_error(request: Request, exc: RequestValidationError) -> JSONResponse:
+    return JSONResponse(
+        status_code=422,
+        content=_error_payload("bad_request", "Некоректні параметри запиту.", _req_id(request)),
+    )
+
+
+@app.exception_handler(Exception)
+async def handle_unexpected_error(request: Request, exc: Exception) -> JSONResponse:
+    req_id = _req_id(request)
+    logger.exception("Unhandled web error request_id=%s", req_id)
+    return JSONResponse(
+        status_code=500,
+        content=_error_payload("unknown", "Внутрішня помилка сервера.", req_id),
+    )
 
 
 def draft_to_dict(draft: jobs.Draft) -> dict:
@@ -56,8 +122,7 @@ def page() -> str:
 
 @app.get("/api/health")
 def api_health() -> dict:
-    """Чинні налаштування — щоб сторінка показала, хто відповідає і які
-    обмеження діють. Ключа тут немає."""
+    """Чинні налаштування — без секретних ключів."""
     return {"gateway": gateway.settings(), "limits": limits.settings()}
 
 
@@ -69,18 +134,22 @@ def api_requests() -> list[dict]:
 
 @app.post("/api/drafts", status_code=202)
 def api_create(payload: DraftIn) -> dict:
-    """Замовити чернетку. Повертає її стан одразу, не чекаючи на
-    генерацію; далі сторінка слухає події.
-
-    Збої тут не оброблено. Невідоме звернення, вичерпаний ліміт
-    (`limits.RateLimited`), збій запуску фонової роботи — усе це поки що
-    закінчується помилкою 500. Що віддати в кожному випадку — статус,
-    заголовок `Retry-After`, тіло помилки в єдиному форматі — вирішуєте
-    ви. Зверніть увагу: збій провайдера сюди не доходить — він стається
-    пізніше, у фоні, і стає подією `error`, а не помилкою цього запиту.
-    """
+    """Замовити чернетку. Повертає її стан одразу, не чекаючи на генерацію."""
     sample = samples.get(payload.request_id)
-    limits.acquire(payload.client)
+    if sample is None:
+        raise AppError(404, "not_found", f"Звернення «{payload.request_id}» не знайдено.")
+
+    try:
+        limits.acquire(payload.client)
+    except limits.RateLimited as exc:
+        retry_sec = max(1, math.ceil(exc.retry_after))
+        raise AppError(
+            429,
+            "rate_limit",
+            f"Перевищено ліміт запитів. Спробуйте знову через {retry_sec} с.",
+            headers={"Retry-After": str(retry_sec)},
+        ) from exc
+
     return draft_to_dict(jobs.start(sample, payload.client))
 
 
@@ -92,22 +161,21 @@ def api_drafts() -> list[dict]:
 
 @app.get("/api/drafts/{draft_id}")
 def api_draft(draft_id: str) -> dict:
-    """Знімок однієї чернетки. Невідомий номер поки що дає 500."""
-    return draft_to_dict(jobs.get(draft_id))
+    """Знімок однієї чернетки."""
+    draft = jobs.get(draft_id)
+    if draft is None:
+        raise AppError(404, "not_found", f"Чернетку «{draft_id}» не знайдено.")
+    return draft_to_dict(draft)
 
 
 @app.get("/api/drafts/{draft_id}/events")
 def api_events(draft_id: str, request: Request) -> StreamingResponse:
-    """Потік подій чернетки у форматі server-sent events.
+    """Потік подій чернетки у форматі server-sent events."""
+    if jobs.get(draft_id) is None:
+        raise AppError(404, "not_found", f"Чернетку «{draft_id}» не знайдено.")
 
-    Браузер при обриві зʼєднання перепідключається сам і надсилає
-    заголовок `Last-Event-ID` — звідси продовжуємо, не повторюючи
-    віддане. Порожній коментар раз на кілька секунд тримає зʼєднання
-    живим; якщо клієнт відключився, спроба записати в нього завершує
-    генератор.
-    """
     try:
-        since = int(request.headers.get("last-event-id") or 0)
+        since = max(0, int(request.headers.get("last-event-id") or 0))
     except ValueError:
         since = 0
 
@@ -119,12 +187,23 @@ def api_events(draft_id: str, request: Request) -> StreamingResponse:
             data = json.dumps(event["data"], ensure_ascii=False)
             yield f"id: {event['id']}\nevent: {event['event']}\ndata: {data}\n\n"
 
-    return StreamingResponse(stream(), media_type="text/event-stream",
-                             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+    return StreamingResponse(
+        stream(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
 
 
 @app.post("/api/drafts/{draft_id}/cancel")
 def api_cancel(draft_id: str) -> dict:
-    """Скасувати генерацію. Скасування вже завершеної або невідомої
-    чернетки поки що дає 500 — який статус тут доречний, вирішуєте ви."""
-    return draft_to_dict(jobs.cancel(draft_id))
+    """Скасувати генерацію."""
+    try:
+        return draft_to_dict(jobs.cancel(draft_id))
+    except jobs.DraftNotFoundError as exc:
+        raise AppError(404, "not_found", f"Чернетку «{draft_id}» не знайдено.") from exc
+    except jobs.DraftAlreadyFinishedError as exc:
+        raise AppError(
+            409,
+            "conflict",
+            f"Чернетку «{draft_id}» уже завершено (статус: {exc}).",
+        ) from exc

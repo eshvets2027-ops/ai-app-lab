@@ -46,29 +46,36 @@ server-sent events; реалізація фонової роботи до цьо
 Поля — відправна точка; змінюючи їх, змініть і сторінку.
 """
 
+
 import datetime
+import logging
 import threading
 import uuid
 from dataclasses import dataclass, field
+from time import perf_counter
 from typing import Iterator
+
+from . import drafting, gateway
+from .providers.base import ProviderError
+
+logger = logging.getLogger("pr10.jobs")
 
 # Статуси, після яких подій більше не буде.
 TERMINAL = {"done", "failed", "cancelled"}
+MAX_DRAFTS = 100
+
+
+class DraftNotFoundError(Exception):
+    """Чернетку не знайдено."""
+
+
+class DraftAlreadyFinishedError(Exception):
+    """Чернетку вже завершено (done, failed або cancelled)."""
 
 
 @dataclass
 class Draft:
-    """Стан однієї чернетки — те, що зберігається в реєстрі і йде на
-    сторінку як знімок.
-
-    `status` — `queued`, `running`, `done`, `failed`, `cancelled`.
-    `text` — накопичений текст. `attempts`, `provider`, `model`,
-    `fallback` — звідки взявся результат. `error` — остаточна помилка,
-    якщо є: `kind`, `message`, `retryable`. `elapsed` — секунди, наприклад
-    `{"first_token": 0.8, "total": 4.1}`. `warnings` — зауваження до
-    чернетки з `drafting.check`. `events` — журнал подій для потоку;
-    у знімок на сторінку не входить.
-    """
+    """Стан однієї чернетки."""
 
     draft_id: str
     request_id: str
@@ -90,6 +97,7 @@ class Draft:
 
 _drafts: dict[str, Draft] = {}
 _order: list[str] = []
+_cancel_events: dict[str, threading.Event] = {}
 _lock = threading.Lock()
 _changed = threading.Condition(_lock)
 
@@ -98,14 +106,36 @@ def _now() -> str:
     return datetime.datetime.now().isoformat(timespec="seconds")
 
 
+def _prune_old_locked() -> None:
+    if len(_order) <= MAX_DRAFTS:
+        return
+    kept: list[str] = []
+    to_remove = len(_order) - MAX_DRAFTS
+    for did in reversed(_order):
+        d = _drafts.get(did)
+        if to_remove > 0 and d is not None and d.status in TERMINAL:
+            _drafts.pop(did, None)
+            _cancel_events.pop(did, None)
+            to_remove -= 1
+        else:
+            kept.append(did)
+    _order[:] = list(reversed(kept))
+
+
 def new_draft(request_id: str, client: str) -> Draft:
-    """Створити чернетку зі статусом `queued` і зареєструвати її.
-    Роботу не запускає — це справа `start`."""
-    draft = Draft(draft_id=uuid.uuid4().hex[:8], request_id=request_id, client=client,
-                  created_at=_now(), updated_at=_now())
+    """Створити чернетку зі статусом `queued` і зареєструвати її."""
+    draft = Draft(
+        draft_id=uuid.uuid4().hex[:8],
+        request_id=request_id,
+        client=client,
+        created_at=_now(),
+        updated_at=_now(),
+    )
     with _lock:
         _drafts[draft.draft_id] = draft
         _order.insert(0, draft.draft_id)
+        _cancel_events[draft.draft_id] = threading.Event()
+        _prune_old_locked()
     return draft
 
 
@@ -117,31 +147,23 @@ def get(draft_id: str) -> Draft | None:
 def list_drafts(limit: int = 50) -> list[Draft]:
     """Чернетки, нові першими."""
     with _lock:
-        return [_drafts[i] for i in _order[:limit]]
+        return [_drafts[i] for i in _order[:limit] if i in _drafts]
+
+
+def _append_event_locked(draft: Draft, event: str, data: dict | None = None) -> None:
+    draft.events.append({"id": len(draft.events) + 1, "event": event, "data": data or {}})
+    draft.updated_at = _now()
+    _changed.notify_all()
 
 
 def emit(draft: Draft, event: str, data: dict | None = None) -> None:
-    """Додати подію до журналу чернетки й розбудити підписників.
-
-    Статус і текст чернетки ця функція не змінює — це робить фонова
-    робота разом із подією, під тим самим замком, якщо їй потрібна
-    узгодженість між знімком і потоком.
-    """
+    """Додати подію до журналу чернетки й розбудити підписників."""
     with _changed:
-        draft.events.append({"id": len(draft.events) + 1, "event": event, "data": data or {}})
-        draft.updated_at = _now()
-        _changed.notify_all()
+        _append_event_locked(draft, event, data)
 
 
 def subscribe(draft_id: str, since: int = 0, heartbeat: float = 15.0) -> Iterator[dict | None]:
-    """Віддавати події чернетки, починаючи з номера `since + 1`.
-
-    Спершу — ті, що вже є, потім — нові в міру надходження. Завершується,
-    коли чернетка в кінцевому статусі й усі події віддано, або коли
-    чернетки немає. Якщо подій немає довше за `heartbeat` секунд, віддає
-    `None`: веб-рівень надсилає порожній коментар, щоб зʼєднання не
-    закрив проксі і щоб помітити, що клієнт відключився.
-    """
+    """Віддавати події чернетки, починаючи з номера `since + 1`."""
     while True:
         with _changed:
             draft = _drafts.get(draft_id)
@@ -161,13 +183,153 @@ def subscribe(draft_id: str, since: int = 0, heartbeat: float = 15.0) -> Iterato
         since += len(pending)
 
 
+def _mark_cancelled_locked(draft: Draft) -> None:
+    draft.status = "cancelled"
+    if not any(ev["event"] == "cancelled" for ev in draft.events):
+        _append_event_locked(draft, "cancelled", {})
+    else:
+        draft.updated_at = _now()
+        _changed.notify_all()
+
+
+def _run_job(draft: Draft, sample: dict, cancel_event: threading.Event) -> None:
+    started = perf_counter()
+    first_token_at: list[float | None] = [None]
+
+    with _changed:
+        if cancel_event.is_set() or draft.status == "cancelled":
+            _mark_cancelled_locked(draft)
+            return
+        draft.status = "running"
+        _append_event_locked(draft, "status", {"status": "running", "detail": "підготовка запиту…"})
+
+    def on_status(info: dict) -> None:
+        with _changed:
+            if cancel_event.is_set() or draft.status in TERMINAL:
+                return
+            if "attempt" in info and info["attempt"] is not None:
+                draft.attempts = int(info["attempt"])
+            if "provider" in info and info["provider"]:
+                draft.provider = info["provider"]
+            if "model" in info and info["model"]:
+                draft.model = info["model"]
+            if "fallback" in info:
+                draft.fallback = bool(info["fallback"])
+            payload = dict(info)
+            payload["status"] = "running"
+            _append_event_locked(draft, "status", payload)
+
+    def on_delta(chunk_text: str) -> None:
+        with _changed:
+            if cancel_event.is_set() or draft.status in TERMINAL:
+                return
+            if first_token_at[0] is None:
+                first_token_at[0] = round(perf_counter() - started, 3)
+            draft.text += chunk_text
+            _append_event_locked(draft, "delta", {"text": chunk_text})
+
+    try:
+        request = drafting.build_request(sample)
+        result = gateway.generate(
+            request,
+            on_delta=on_delta,
+            on_status=on_status,
+            is_cancelled=cancel_event.is_set,
+        )
+        warnings = drafting.check(result.text, sample)
+        total_sec = round(perf_counter() - started, 3)
+        ft = first_token_at[0] if first_token_at[0] is not None else result.first_token_elapsed
+        elapsed: dict[str, float] = {"total": total_sec}
+        if ft is not None:
+            elapsed["first_token"] = round(ft, 3)
+
+        with _changed:
+            if cancel_event.is_set() or draft.status == "cancelled":
+                _mark_cancelled_locked(draft)
+                return
+            draft.status = "done"
+            draft.text = result.text
+            draft.provider = result.provider
+            draft.model = result.model
+            draft.attempts = result.attempts
+            draft.fallback = result.fallback
+            draft.usage = result.usage
+            draft.elapsed = elapsed
+            draft.warnings = warnings
+            _append_event_locked(
+                draft,
+                "done",
+                {
+                    "text": result.text,
+                    "provider": result.provider,
+                    "model": result.model,
+                    "usage": result.usage,
+                    "elapsed": elapsed,
+                    "attempts": result.attempts,
+                    "fallback": result.fallback,
+                    "warnings": warnings,
+                },
+            )
+    except ProviderError as err:
+        total_sec = round(perf_counter() - started, 3)
+        with _changed:
+            if err.kind == "cancelled" or cancel_event.is_set() or draft.status == "cancelled":
+                _mark_cancelled_locked(draft)
+                return
+            draft.status = "failed"
+            draft.elapsed = {"total": total_sec}
+            draft.error = {
+                "kind": err.kind,
+                "message": err.message,
+                "retryable": err.retryable,
+            }
+            _append_event_locked(draft, "error", dict(draft.error))
+    except Exception:  # noqa: BLE001
+        logger.exception("Unhandled error in draft job %s", draft.draft_id)
+        total_sec = round(perf_counter() - started, 3)
+        with _changed:
+            if cancel_event.is_set() or draft.status == "cancelled":
+                _mark_cancelled_locked(draft)
+                return
+            draft.status = "failed"
+            draft.elapsed = {"total": total_sec}
+            draft.error = {
+                "kind": "unknown",
+                "message": "Внутрішня помилка під час генерації чернетки.",
+                "retryable": False,
+            }
+            _append_event_locked(draft, "error", dict(draft.error))
+
+
 def start(sample: dict, client: str) -> Draft:
-    """Створити чернетку для звернення `sample` і запустити генерацію у
-    фоні. Повертає чернетку одразу — найімовірніше, ще `queued`."""
-    raise NotImplementedError("start ще не реалізовано")
+    """Створити чернетку для звернення `sample` і запустити генерацію у фоні."""
+    draft = new_draft(request_id=sample["id"], client=client)
+    with _lock:
+        cancel_event = _cancel_events.get(draft.draft_id)
+        if cancel_event is None:
+            cancel_event = threading.Event()
+            _cancel_events[draft.draft_id] = cancel_event
+
+    worker = threading.Thread(
+        target=_run_job,
+        args=(draft, sample, cancel_event),
+        name=f"draft-{draft.draft_id}",
+        daemon=True,
+    )
+    worker.start()
+    return draft
 
 
 def cancel(draft_id: str) -> Draft:
-    """Попросити фонову роботу зупинитися. Повертає чернетку; якщо її
-    немає або вона вже завершена — вирішуєте ви."""
-    raise NotImplementedError("cancel ще не реалізовано")
+    """Попросити фонову роботу зупинитися."""
+    with _changed:
+        draft = _drafts.get(draft_id)
+        if draft is None:
+            raise DraftNotFoundError(draft_id)
+        if draft.status in TERMINAL:
+            raise DraftAlreadyFinishedError(draft.status)
+        cancel_event = _cancel_events.get(draft_id)
+        if cancel_event is not None:
+            cancel_event.set()
+        _mark_cancelled_locked(draft)
+        return draft

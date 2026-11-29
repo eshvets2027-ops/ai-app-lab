@@ -11,20 +11,14 @@
 далі не залежав від конкретного провайдера.
 """
 
+
 from dataclasses import dataclass, field
 from typing import Iterator, Protocol
 
 
 @dataclass
 class Request:
-    """Що просимо згенерувати.
-
-    `messages` — історія у звичному форматі ролей. `model` — назва
-    моделі або `None`, тоді провайдер бере свою за замовчуванням.
-    `metadata` — те, що не йде моделі, але потрібне нам: наприклад,
-    `request_id` звернення, щоб підставний провайдер знав, яку чернетку
-    віддати, а журнал — до чого належить виклик.
-    """
+    """Що просимо згенерувати."""
 
     messages: list[dict]
     max_tokens: int
@@ -35,12 +29,7 @@ class Request:
 
 @dataclass
 class Chunk:
-    """Один фрагмент відповіді в режимі streaming.
-
-    `text` — приріст тексту (може бути порожнім). `usage` і
-    `finish_reason` деякі провайдери віддають лише в останньому
-    фрагменті — тоді вони заповнені тільки там.
-    """
+    """Один фрагмент відповіді в режимі streaming."""
 
     text: str
     usage: dict | None = None
@@ -49,12 +38,7 @@ class Chunk:
 
 @dataclass
 class Result:
-    """Підсумок одного вдалого звертання.
-
-    `provider` — назва провайдера, `model` — модель, яка насправді
-    відповіла (у запасному варіанті вона може відрізнятися від
-    замовленої). `usage` — токени, якщо провайдер їх повернув.
-    """
+    """Підсумок одного вдалого звертання."""
 
     text: str
     provider: str
@@ -62,28 +46,23 @@ class Result:
     usage: dict | None = None
     finish_reason: str | None = None
     elapsed: float | None = None
+    attempts: int = 1
+    fallback: bool = False
+    first_token_elapsed: float | None = None
 
 
 class ProviderError(Exception):
-    """Збій провайдера, зведений до виду, зрозумілого шлюзу.
+    """Збій провайдера, зведений до виду, зрозумілого шлюзу."""
 
-    `kind` — вид збою: `timeout` (не дочекалися), `rate_limit` (429),
-    `unavailable` (5xx, обрив зʼєднання), `auth` (невірний або
-    протермінований ключ), `bad_request` (провайдер не прийняв запит),
-    `cancelled` (перервано на наше прохання), `unknown`. `retryable` —
-    чи має сенс повторити ту саму спробу. `retry_after` — скільки
-    секунд просив зачекати провайдер, якщо просив. `message` — текст,
-    який можна показати людині; `detail` — технічні подробиці для
-    журналу, не для сторінки.
-
-    Який виняток SDK у який `kind` перетворюється — рішення реалізації
-    провайдера. Чи повторювати `kind` із `retryable=True` — рішення
-    шлюзу: він знає про спроби, бюджет часу й запасний варіант, а
-    провайдер — ні.
-    """
-
-    def __init__(self, kind: str, message: str, *, retryable: bool = False,
-                 retry_after: float | None = None, detail: str | None = None) -> None:
+    def __init__(
+        self,
+        kind: str,
+        message: str,
+        *,
+        retryable: bool = False,
+        retry_after: float | None = None,
+        detail: str | None = None,
+    ) -> None:
         super().__init__(message)
         self.kind = kind
         self.message = message
@@ -93,14 +72,7 @@ class ProviderError(Exception):
 
 
 class Provider(Protocol):
-    """Те, що вміє будь-який провайдер.
-
-    `complete` повертає відповідь цілком. `stream` віддає фрагменти в
-    міру надходження; споживач може перестати читати достроково — тоді
-    реалізація має закрити зʼєднання, а не дочитувати до кінця.
-    Обидва методи або повертають результат, або підіймають
-    `ProviderError` — ніяких винятків SDK назовні.
-    """
+    """Те, що вміє будь-який провайдер."""
 
     name: str
 
