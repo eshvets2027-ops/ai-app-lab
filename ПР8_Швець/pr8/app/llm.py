@@ -158,18 +158,12 @@ def chat(messages: list[dict], tools: list[dict], tool_choice: str = "auto") -> 
 
     assistant_message: dict = {"role": "assistant", "content": msg.content or ""}
     if tool_calls:
-        assistant_message = {
-            "role": "assistant",
-            "content": msg.content or "",
-            "tool_calls": [
-                {
-                    "id": tc["id"],
-                    "type": "function",
-                    "function": {"name": tc["name"], "arguments": tc["arguments"]},
-                }
-                for tc in tool_calls
-            ],
-        }
+        dumped = msg.model_dump(exclude_none=True)
+        if not dumped.get("content"):
+            dumped.pop("content", None)
+        assistant_message = dumped
+    else:
+        assistant_message = {"role": "assistant", "content": msg.content or ""}
 
     usage = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
     if response.usage:
