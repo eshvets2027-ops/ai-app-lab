@@ -17,30 +17,22 @@ HTTP-статусом.
 Далі відкрийте http://127.0.0.1:8000
 """
 
+
 from dataclasses import asdict
 from pathlib import Path
 from typing import Literal
-
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel
-
 from shop import service
-
-from . import assistant, store, workflow
+from . import assistant, llm, store, workflow
 
 app = FastAPI(title="Звернення клієнтів — ПР9")
-
 INDEX_PAGE = Path(__file__).parent / "templates" / "index.html"
 
 
 class RequestIn(BaseModel):
-    """Нове звернення зі сторінки.
-
-    `customer_id` — клієнт, обраний на сторінці. Тут він заміняє вхід у
-    кабінет: у справжньому застосунку веб-рівень узяв би його із сесії.
-    `mode` — хто обробляє: `workflow` або `agent` (помічник із ПР8).
-    """
+    """Нове звернення зі сторінки."""
 
     customer_id: str
     text: str
@@ -63,11 +55,7 @@ def run_to_dict(run: workflow.Run) -> dict:
 
 
 def answer_to_dict(result: assistant.Answer) -> dict:
-    """Перетворити результат агента з ПР8 на те, що піде на сторінку.
-
-    Якщо в ПР8 ви змінили склад `Answer` чи `ToolTrace`, перенесіть
-    сюди й свою `answer_to_dict` з `pr8/app/main.py`.
-    """
+    """Перетворити результат агента з ПР8 на те, що піде на сторінку."""
     return {
         "mode": "agent",
         "answer": result.text,
@@ -94,52 +82,71 @@ def api_customers() -> list[dict]:
 
 @app.post("/api/reset")
 def api_reset() -> dict:
-    """Повернути дані магазину до початкового стану: створені повернення
-    й скасування зникають. Збережені звернення не зачіпаються — їх
-    видаляйте з `RUNS_DIR` самі, якщо потрібно."""
+    """Повернути дані магазину до початкового стану."""
     service.reset()
     return {"ok": True}
 
 
 @app.post("/api/requests")
 def api_create(payload: RequestIn) -> dict:
-    """Прийняти звернення й обробити його обраним способом.
+    """Прийняти звернення й обробити його обраним способом."""
+    text = payload.text.strip()
+    if not text:
+        raise HTTPException(status_code=400, detail="Текст звернення не може бути порожнім.")
 
-    Workflow повертає стан звернення (див. `run_to_dict`), агент —
-    відповідь і журнал викликів, як у ПР8 (див. `answer_to_dict`).
+    customer_id = payload.customer_id.strip()
+    known_ids = {c["customer_id"] for c in service.list_customers()}
+    if customer_id not in known_ids:
+        raise HTTPException(status_code=404, detail=f"Клієнта {customer_id!r} не знайдено.")
 
-    Збої тут не оброблено. Порожній текст, невідомий клієнт, збій
-    моделі, недоступний сервіс магазину — усе це поки що закінчується
-    помилкою 500. Зверніть увагу: звернення, яке workflow довів до
-    контрольованого стану «зупинено» чи «збій», — це не помилка запиту.
-    """
     if payload.mode == "agent":
-        return answer_to_dict(assistant.answer(payload.text, payload.customer_id))
-    return run_to_dict(workflow.start(payload.text, payload.customer_id))
+        try:
+            return answer_to_dict(assistant.answer(text, customer_id))
+        except llm.LLMError as exc:
+            raise HTTPException(status_code=502, detail=str(exc))
+        except Exception:
+            raise HTTPException(
+                status_code=500,
+                detail="Внутрішня помилка під час роботи агента.",
+            )
+
+    try:
+        return run_to_dict(workflow.start(text, customer_id))
+    except Exception:
+        raise HTTPException(
+            status_code=500,
+            detail="Внутрішня помилка під час запуску workflow.",
+        )
 
 
 @app.get("/api/runs")
 def api_runs(status: str | None = None) -> list[dict]:
-    """Звернення, оброблені workflow, — усі або з певним статусом.
-
-    Черга оператора на сторінці — це `?status=awaiting_approval`. Якщо
-    ваш статус очікування називається інакше, змініть його в сторінці.
-    """
+    """Звернення, оброблені workflow, — усі або з певним статусом."""
     return [run_to_dict(run) for run in store.list_runs(status)]
 
 
 @app.get("/api/runs/{run_id}")
 def api_run(run_id: str) -> dict:
-    """Стан одного звернення. Невідомий номер поки що дає 500."""
-    return run_to_dict(store.load(run_id))
+    """Стан одного звернення."""
+    run = store.load(run_id)
+    if run is None:
+        raise HTTPException(status_code=404, detail=f"Звернення {run_id!r} не знайдено.")
+    return run_to_dict(run)
 
 
 @app.post("/api/runs/{run_id}/decision")
 def api_decision(run_id: str, payload: DecisionIn) -> dict:
-    """Рішення оператора: підтвердити чи відхилити дію.
-
-    Що робити з рішенням щодо звернення, яке не чекає підтвердження,
-    уже підтверджене чи не існує, — вирішують workflow і цей ендпоінт.
-    Поки що будь-який збій — 500.
-    """
-    return run_to_dict(workflow.resume(run_id, payload.approve, payload.comment))
+    """Рішення оператора: підтвердити чи відхилити дію."""
+    try:
+        return run_to_dict(workflow.resume(run_id, payload.approve, payload.comment))
+    except workflow.RunNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except workflow.InvalidTransitionError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception:
+        raise HTTPException(
+            status_code=500,
+            detail="Внутрішня помилка під час обробки рішення оператора.",
+        )
