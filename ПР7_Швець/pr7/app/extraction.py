@@ -26,7 +26,6 @@
 
 from dataclasses import dataclass, field
 from time import perf_counter
-
 from app.images import prepare
 from app.llm import extract
 from app.rules import check
@@ -44,30 +43,23 @@ class Result:
     usage: dict = field(default_factory=dict)
 
 
-def decide(document, issues):
-    """Визначає остаточне рішення щодо накладної."""
-
-    reasons = []
-
+def decide(document: dict | None, issues: list) -> tuple[str, list[str]]:
+    """Визначає остаточне рішення: auto / review / reject."""
     if not document:
         return "reject", ["Не вдалося отримати дані документа."]
 
     if document.get("document_type") != "invoice":
-        return "reject", ["Зображення не містить рахунок-фактуру або накладну."]
+        return "reject", ["Документ не є рахунком на оплату (накладна або інший тип)."]
 
     supplier = document.get("supplier") or {}
     buyer = document.get("buyer") or {}
-    items = document.get("items") or {}
-    totals = document.get("totals") or {}
+    items = document.get("items") or []
 
     if not supplier.get("name") and not buyer.get("name") and not items:
-        return "reject", ["Не вдалося розпізнати основні дані документа."]
-
-    for issue in issues:
-        reasons.append(issue.message)
+        return "reject", ["Не вдалося розпізнати основні реквізити документа."]
 
     if issues:
-        return "review", reasons
+        return "review", [issue.message for issue in issues]
 
     required_values = [
         document.get("invoice_number"),
@@ -77,53 +69,42 @@ def decide(document, issues):
         supplier.get("iban"),
         buyer.get("name"),
         buyer.get("code"),
-        totals.get("total")
+        document.get("total_without_vat"),
+        document.get("vat"),
+        document.get("total_due"),
     ]
+    if any(v is None or v == "" for v in required_values) or not items:
+        return "review", ["Не всі обовʼязкові поля або позиції заповнені."]
 
-    if not all(value is not None and value != "" for value in required_values):
-        return "review", ["Не всі обов'язкові поля документа заповнені."]
-
-    if not items:
-        return "review", ["У документі не знайдено товарних позицій."]
-
-    return "auto", ["Документ пройшов усі перевірки."]
+    return "auto", ["Документ пройшов усі програмні перевірки."]
 
 
 def process(content: bytes) -> Result:
-    """Виконує повний цикл обробки зображення накладної."""
-
+    """Повний цикл обробки зображення рахунку."""
     elapsed = {}
 
-    try:
-        start = perf_counter()
-        prepared = prepare(content)
-        elapsed["image"] = round(perf_counter() - start, 3)
+    t0 = perf_counter()
+    prepared = prepare(content)
+    elapsed["image"] = round(perf_counter() - t0, 3)
 
-        start = perf_counter()
-        llm_result = extract(prepared)
-        elapsed["model"] = round(perf_counter() - start, 3)
+    t1 = perf_counter()
+    llm_result = extract(prepared)
+    elapsed["model"] = round(perf_counter() - t1, 3)
 
-        document = llm_result.get("document")
+    document = llm_result.get("document")
 
-        start = perf_counter()
-        issues = check(document)
-        elapsed["validation"] = round(perf_counter() - start, 3)
+    t2 = perf_counter()
+    issues = check(document)
+    decision, reasons = decide(document, issues)
+    elapsed["validation"] = round(perf_counter() - t2, 3)
 
-        decision, reasons = decide(document, issues)
-
-        return Result(
-            decision=decision,
-            reasons=reasons,
-            document=document,
-            issues=issues,
-            image={
-                "original": prepared.original,
-                "sent": prepared.sent
-            },
-            model=llm_result.get("model"),
-            elapsed=elapsed,
-            usage=llm_result.get("usage", {})
-        )
-
-    except Exception:
-        raise
+    return Result(
+        decision=decision,
+        reasons=reasons,
+        document=document,
+        issues=issues,
+        image={"original": prepared.original, "sent": prepared.sent},
+        model=llm_result.get("model"),
+        elapsed=elapsed,
+        usage=llm_result.get("usage", {}),
+    )

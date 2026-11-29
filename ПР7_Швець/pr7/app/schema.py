@@ -33,19 +33,13 @@ from datetime import date
 
 
 class SchemaError(Exception):
-    """Model response does not match the expected schema."""
+    """Відповідь моделі не відповідає очікуваній схемі."""
 
 
 def output_schema() -> dict:
-    """Return JSON Schema for extracted invoice data."""
-
-    nullable_string = {
-        "type": ["string", "null"]
-    }
-
-    nullable_number = {
-        "type": ["number", "null"]
-    }
+    """Повертає JSON Schema для вилучених даних рахунку."""
+    nullable_string = {"type": ["string", "null"]}
+    nullable_number = {"type": ["number", "null"]}
 
     return {
         "type": "object",
@@ -53,44 +47,29 @@ def output_schema() -> dict:
         "properties": {
             "document_type": {
                 "type": "string",
-                "enum": [
-                    "invoice",
-                    "delivery_note",
-                    "other"
-                ]
+                "enum": ["invoice", "delivery_note", "other"],
             },
             "invoice_number": nullable_string,
-            "date": {
-                "type": ["string", "null"]
-            },
-            "valid_until": {
-                "type": ["string", "null"]
-            },
+            "date": nullable_string,
+            "valid_until": nullable_string,
             "supplier": {
                 "type": "object",
                 "additionalProperties": False,
                 "properties": {
                     "name": nullable_string,
                     "code": nullable_string,
-                    "iban": nullable_string
+                    "iban": nullable_string,
                 },
-                "required": [
-                    "name",
-                    "code",
-                    "iban"
-                ]
+                "required": ["name", "code", "iban"],
             },
             "buyer": {
                 "type": "object",
                 "additionalProperties": False,
                 "properties": {
                     "name": nullable_string,
-                    "code": nullable_string
+                    "code": nullable_string,
                 },
-                "required": [
-                    "name",
-                    "code"
-                ]
+                "required": ["name", "code"],
             },
             "items": {
                 "type": "array",
@@ -102,20 +81,14 @@ def output_schema() -> dict:
                         "unit": nullable_string,
                         "quantity": nullable_number,
                         "price": nullable_number,
-                        "amount": nullable_number
+                        "amount": nullable_number,
                     },
-                    "required": [
-                        "name",
-                        "unit",
-                        "quantity",
-                        "price",
-                        "amount"
-                    ]
-                }
+                    "required": ["name", "unit", "quantity", "price", "amount"],
+                },
             },
             "total_without_vat": nullable_number,
             "vat": nullable_number,
-            "total_due": nullable_number
+            "total_due": nullable_number,
         },
         "required": [
             "document_type",
@@ -127,153 +100,87 @@ def output_schema() -> dict:
             "items",
             "total_without_vat",
             "vat",
-            "total_due"
-        ]
+            "total_due",
+        ],
     }
 
 
-def _check_string(value, field):
+def _check_string(value, field: str):
     if value is not None and not isinstance(value, str):
-        raise SchemaError(
-            f"Поле {field} повинно бути рядком або null."
-        )
+        raise SchemaError(f"Поле {field} повинно бути рядком або null.")
 
 
-def _check_number(value, field):
+def _check_number(value, field: str):
     if value is not None:
         if isinstance(value, bool) or not isinstance(value, (int, float)):
-            raise SchemaError(
-                f"Поле {field} повинно бути числом або null."
-            )
-
+            raise SchemaError(f"Поле {field} повинно бути числом або null.")
         if value < 0:
-            raise SchemaError(
-                f"Поле {field} не може бути від'ємним."
-            )
+            raise SchemaError(f"Поле {field} не може бути відʼємним.")
 
 
 def validate(raw: str) -> dict:
-    """Parse and validate the model JSON response."""
-
+    """Розбирає JSON та перевіряє відповідність схемі."""
     if not isinstance(raw, str) or not raw.strip():
         raise SchemaError("Модель повернула порожню відповідь.")
 
     text = raw.strip()
-
-    # Remove Markdown code fences if the model added them.
-    text = re.sub(r"^```(?:json)?\s*", "", text)
-    text = re.sub(r"\s*```$", "", text)
+    text = re.sub(r"^\`\`\`(?:json)?\s*", "", text)
+    text = re.sub(r"\s*\`\`\`$", "", text)
 
     try:
         document = json.loads(text)
     except json.JSONDecodeError as error:
-        raise SchemaError(
-            f"Модель повернула некоректний JSON: {error}"
-        )
+        raise SchemaError(f"Модель повернула некоректний JSON: {error}")
 
     if not isinstance(document, dict):
-        raise SchemaError(
-            "Відповідь моделі повинна бути JSON-об'єктом."
-        )
+        raise SchemaError("Відповідь моделі повинна бути JSON-обʼєктом.")
 
     schema = output_schema()
-
-    required = schema["required"]
-
-    for field in required:
+    for field in schema["required"]:
         if field not in document:
-            raise SchemaError(
-                f"Відсутнє обов'язкове поле: {field}."
-            )
+            raise SchemaError(f"Відсутнє обовʼязкове поле: {field}.")
 
-    allowed = set(schema["properties"])
-
-    unknown = set(document) - allowed
-
+    unknown = set(document) - set(schema["properties"])
     if unknown:
-        raise SchemaError(
-            "Невідомі поля: " + ", ".join(sorted(unknown))
-        )
+        raise SchemaError("Невідомі поля: " + ", ".join(sorted(unknown)))
 
-    if document["document_type"] not in (
-        "invoice",
-        "delivery_note",
-        "other"
-    ):
+    if document["document_type"] not in ("invoice", "delivery_note", "other"):
         raise SchemaError("Невідомий тип документа.")
 
     for field in ("invoice_number", "date", "valid_until"):
         _check_string(document[field], field)
-
     for field in ("total_without_vat", "vat", "total_due"):
         _check_number(document[field], field)
 
     for group in ("supplier", "buyer"):
         value = document[group]
-
         if not isinstance(value, dict):
-            raise SchemaError(
-                f"Поле {group} повинно бути об'єктом."
-            )
-
-        expected = (
-            {"name", "code", "iban"}
-            if group == "supplier"
-            else {"name", "code"}
-        )
-
+            raise SchemaError(f"Поле {group} повинно бути обʼєктом.")
+        expected = {"name", "code", "iban"} if group == "supplier" else {"name", "code"}
         if set(value) != expected:
-            raise SchemaError(
-                f"Неправильна структура поля {group}."
-            )
-
+            raise SchemaError(f"Неправильна структура поля {group}.")
         for field, item in value.items():
             _check_string(item, f"{group}.{field}")
 
     if not isinstance(document["items"], list):
         raise SchemaError("Поле items повинно бути списком.")
 
-    for number, item in enumerate(document["items"]):
+    for idx, item in enumerate(document["items"]):
         if not isinstance(item, dict):
-            raise SchemaError(
-                f"Позиція {number + 1} повинна бути об'єктом."
-            )
-
-        expected = {
-            "name",
-            "unit",
-            "quantity",
-            "price",
-            "amount"
-        }
-
-        if set(item) != expected:
-            raise SchemaError(
-                f"Неправильна структура позиції {number + 1}."
-            )
-
+            raise SchemaError(f"Позиція {idx + 1} повинна бути обʼєктом.")
+        if set(item) != {"name", "unit", "quantity", "price", "amount"}:
+            raise SchemaError(f"Неправильна структура позиції {idx + 1}.")
         for field in ("name", "unit"):
-            _check_string(
-                item[field],
-                f"items.{number}.{field}"
-            )
-
+            _check_string(item[field], f"items.{idx}.{field}")
         for field in ("quantity", "price", "amount"):
-            _check_number(
-                item[field],
-                f"items.{number}.{field}"
-            )
+            _check_number(item[field], f"items.{idx}.{field}")
 
-    # Validate ISO dates when present.
     for field in ("date", "valid_until"):
         value = document[field]
-
         if value is not None:
             try:
                 date.fromisoformat(value)
             except ValueError:
-                raise SchemaError(
-                    f"Поле {field} повинно мати формат YYYY-MM-DD."
-                )
+                raise SchemaError(f"Поле {field} повинно мати формат YYYY-MM-DD.")
 
     return document
