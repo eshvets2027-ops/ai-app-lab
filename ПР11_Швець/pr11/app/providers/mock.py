@@ -46,11 +46,14 @@
 """
 
 import os
+import random
+import time
 from typing import Iterator
 
 from dotenv import load_dotenv
 
 from .base import Chunk, ProviderError, Request, Result
+from .. import samples
 
 load_dotenv()
 
@@ -66,11 +69,76 @@ class MockProvider:
     name = "mock"
     model = "mock-1"
 
+    @staticmethod
+    def _reply(request: Request) -> str:
+        request_id = request.metadata.get("request_id")
+        sample = samples.get(str(request_id)) if request_id else None
+        if sample and sample.get("reply_example"):
+            return sample["reply_example"]
+        return "Добрий день! Дякуємо за звернення. Ми перевіримо надану інформацію та повернемося до вас."
+
+    @staticmethod
+    def _usage(request: Request, text: str) -> dict:
+        prompt_text = " ".join(str(message.get("content", "")) for message in request.messages)
+        prompt_tokens = max(1, round(len(prompt_text.split()) * 1.35))
+        completion_tokens = max(1, round(len(text.split()) * 1.25))
+        return {"prompt_tokens": prompt_tokens, "completion_tokens": completion_tokens,
+                "total_tokens": prompt_tokens + completion_tokens}
+
+    @staticmethod
+    def _failure(request: Request) -> str | None:
+        forced = request.metadata.get("mock_failure_kind")
+        if forced:
+            return str(forced)
+        if FAILURE_RATE > 0 and random.random() < FAILURE_RATE:
+            return FAILURE_KIND
+        return None
+
+    @staticmethod
+    def _raise_failure(kind: str) -> None:
+        if kind == "timeout":
+            time.sleep(max(FIRST_DELAY_MS / 1000, 0.1))
+            raise ProviderError("timeout", "Не вдалося дочекатися відповіді провайдера.", retryable=True)
+        if kind == "rate_limit":
+            raise ProviderError("rate_limit", "Провайдер тимчасово обмежив кількість запитів.",
+                                retryable=True, retry_after=0.1)
+        if kind == "auth":
+            raise ProviderError("auth", "Провайдер відхилив облікові дані.", retryable=False)
+        if kind == "bad_request":
+            raise ProviderError("bad_request", "Провайдер не прийняв запит.", retryable=False)
+        if kind == "mid_stream":
+            return
+        raise ProviderError("unavailable", "Підставний провайдер тимчасово недоступний.", retryable=True)
+
     def complete(self, request: Request) -> Result:
         """Повернути відповідь цілком — після тих самих затримок і з
         тими самими збоями, що й у `stream`."""
-        raise NotImplementedError("MockProvider.complete ще не реалізовано")
+        started = time.perf_counter()
+        time.sleep(max(0, FIRST_DELAY_MS / 1000))
+        failure = self._failure(request)
+        if failure and failure != "mid_stream":
+            self._raise_failure(failure)
+        text = self._reply(request)
+        if failure == "mid_stream":
+            raise ProviderError("unavailable", "Потік відповіді перервався.", retryable=True)
+        return Result(text=text, provider=self.name, model=self.model, usage=self._usage(request, text),
+                      finish_reason="stop", elapsed=time.perf_counter() - started)
 
     def stream(self, request: Request) -> Iterator[Chunk]:
         """Віддавати текст фрагментами з затримкою `DELAY_MS` між ними."""
-        raise NotImplementedError("MockProvider.stream ще не реалізовано")
+        time.sleep(max(0, FIRST_DELAY_MS / 1000))
+        failure = self._failure(request)
+        if failure and failure not in {"mid_stream"}:
+            self._raise_failure(failure)
+        text = self._reply(request)
+        words = text.split(" ")
+        split_at = max(1, len(words) // 2)
+        chunks = [" ".join(words[:split_at]), " ".join(words[split_at:])]
+        for index, part in enumerate(chunks):
+            if index:
+                time.sleep(max(0, DELAY_MS / 1000))
+            if part:
+                yield Chunk(text=part + (" " if index == 0 else ""))
+            if failure == "mid_stream" and index == 0:
+                raise ProviderError("unavailable", "Потік відповіді перервався.", retryable=True)
+        yield Chunk(text="", usage=self._usage(request, text), finish_reason="stop")

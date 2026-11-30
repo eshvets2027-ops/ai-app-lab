@@ -36,8 +36,9 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Iterator
 
-from fastapi import FastAPI, Request
-from fastapi.responses import HTMLResponse, StreamingResponse
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel
 
 from . import budget, cache, costs, drafting, gateway, jobs, limits, samples, telemetry
@@ -82,9 +83,18 @@ async def request_context(request: Request, call_next):
         status = response.status_code
         response.headers["X-Request-ID"] = request_id
         return response
-    except Exception:
-        log.exception("http.unhandled", extra={"method": request.method, "path": request.url.path})
-        raise
+    except Exception as exc:
+        # Do not echo exception text: SDK messages can contain request data.
+        log.error("http.unhandled", extra={
+            "method": request.method, "path": request.url.path, "exception_type": type(exc).__name__,
+        })
+        status = 500
+        return JSONResponse(
+            status_code=status,
+            content={"error": {"kind": "unknown", "message": "Внутрішня помилка сервера.",
+                               "request_id": request_id}},
+            headers={"X-Request-ID": request_id},
+        )
     finally:
         log.info("http.request", extra={
             "method": request.method,
@@ -93,6 +103,31 @@ async def request_context(request: Request, call_next):
             "duration_ms": round((time.perf_counter() - started) * 1000, 1),
         })
         telemetry.request_id_var.reset(token)
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_error(request: Request, exc: RequestValidationError):
+    request_id = telemetry.request_id_var.get() or telemetry.new_request_id()
+    return JSONResponse(
+        status_code=422,
+        content={"error": {"kind": "validation", "message": "Перевірте передані дані.",
+                           "request_id": request_id}},
+        headers={"X-Request-ID": request_id},
+    )
+
+
+@app.exception_handler(HTTPException)
+async def http_error(request: Request, exc: HTTPException):
+    request_id = telemetry.request_id_var.get() or telemetry.new_request_id()
+    message = exc.detail if isinstance(exc.detail, str) else "Запит не вдалося виконати."
+    kind = "not_found" if exc.status_code == 404 else "conflict" if exc.status_code == 409 else "http_error"
+    headers = dict(exc.headers or {})
+    headers["X-Request-ID"] = request_id
+    return JSONResponse(
+        status_code=exc.status_code,
+        content={"error": {"kind": kind, "message": message, "request_id": request_id}},
+        headers=headers,
+    )
 
 
 def draft_to_dict(draft: jobs.Draft) -> dict:
@@ -160,8 +195,23 @@ def api_create(payload: DraftIn) -> dict:
     вирішуєте ви.
     """
     sample = samples.get(payload.request_id)
-    limits.acquire(payload.client)
-    return draft_to_dict(jobs.start(sample, payload.client, fresh=payload.fresh))
+    if sample is None:
+        raise HTTPException(status_code=404, detail="Звернення не знайдено.")
+    try:
+        limits.acquire(payload.client)
+    except limits.RateLimited as exc:
+        log.warning("rate_limit.rejected", extra={
+            "client": payload.client[:100], "retry_after": round(exc.retry_after, 1),
+        })
+        raise HTTPException(
+            status_code=429,
+            detail="Забагато запитів. Спробуйте пізніше.",
+            headers={"Retry-After": str(max(1, int(exc.retry_after)))},
+        ) from None
+    try:
+        return draft_to_dict(jobs.start(sample, payload.client, fresh=payload.fresh))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
 
 
 @app.get("/api/drafts")
@@ -173,7 +223,10 @@ def api_drafts() -> list[dict]:
 @app.get("/api/drafts/{draft_id}")
 def api_draft(draft_id: str) -> dict:
     """Знімок однієї чернетки. Невідомий номер поки що дає 500."""
-    return draft_to_dict(jobs.get(draft_id))
+    draft = jobs.get(draft_id)
+    if draft is None:
+        raise HTTPException(status_code=404, detail="Чернетку не знайдено.")
+    return draft_to_dict(draft)
 
 
 @app.get("/api/drafts/{draft_id}/events")
@@ -186,10 +239,13 @@ def api_events(draft_id: str, request: Request) -> StreamingResponse:
     живим; якщо клієнт відключився, спроба записати в нього завершує
     генератор.
     """
+    if jobs.get(draft_id) is None:
+        raise HTTPException(status_code=404, detail="Чернетку не знайдено.")
     try:
         since = int(request.headers.get("last-event-id") or 0)
     except ValueError:
         since = 0
+    since = max(0, since)
 
     def stream() -> Iterator[str]:
         for event in jobs.subscribe(draft_id, since):
@@ -207,4 +263,9 @@ def api_events(draft_id: str, request: Request) -> StreamingResponse:
 def api_cancel(draft_id: str) -> dict:
     """Скасувати генерацію. Скасування вже завершеної або невідомої
     чернетки поки що дає 500 — який статус тут доречний, вирішуєте ви."""
-    return draft_to_dict(jobs.cancel(draft_id))
+    try:
+        return draft_to_dict(jobs.cancel(draft_id))
+    except jobs.JobNotFound as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from None
+    except jobs.JobConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from None

@@ -34,12 +34,17 @@
 """
 
 import os
+import threading
+import time
+from collections import defaultdict, deque
 
 from dotenv import load_dotenv
 
 load_dotenv()
 
 PER_MINUTE = int(os.getenv("RATE_LIMIT_PER_MINUTE", "10"))
+_lock = threading.Lock()
+_windows: dict[str, deque[float]] = defaultdict(deque)
 
 
 class RateLimited(Exception):
@@ -60,4 +65,12 @@ def acquire(client: str) -> None:
 
     Викликається веб-рівнем перед створенням кожної чернетки.
     """
-    raise NotImplementedError("acquire ще не реалізовано")
+    now = time.monotonic()
+    key = (client or "anonymous")[:100]
+    with _lock:
+        window = _windows[key]
+        while window and now - window[0] >= 60:
+            window.popleft()
+        if len(window) >= max(1, PER_MINUTE):
+            raise RateLimited(max(1.0, 60 - (now - window[0])))
+        window.append(now)

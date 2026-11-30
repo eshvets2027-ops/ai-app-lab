@@ -30,7 +30,9 @@
   Суми за день складаються з тисяч дрібних чисел.
 """
 
+
 import os
+import re
 
 from dotenv import load_dotenv
 
@@ -55,8 +57,19 @@ def settings() -> dict:
     }
 
 
+def upper_bound(prompt_text: str, max_tokens: int, *, provider: str | None = None) -> float:
+    """Консервативна сума для резервування бюджету перед викликом."""
+    if provider == "mock" and not MOCK_BILLABLE:
+        return 0.0
+    # One token per character is an intentionally high ceiling for a text
+    # prompt; output is bounded by max_tokens. It makes concurrent budget
+    # reservations safe even when the provider's tokenizer is unknown.
+    input_tokens = max(1, len(prompt_text or ""))
+    return round((input_tokens * PRICE_INPUT + max(0, max_tokens) * PRICE_OUTPUT) / 1_000_000, 9)
+
+
 def estimate(usage: dict | None, *, provider: str | None = None, model: str | None = None,
-             text: str | None = None) -> tuple[float | None, bool]:
+             text: str | None = None, prompt_text: str | None = None) -> tuple[float | None, bool]:
     """Оцінити вартість одного звертання до провайдера.
 
     `usage` — те, що повернув провайдер (може бути `None`); `provider` і
@@ -66,4 +79,34 @@ def estimate(usage: dict | None, *, provider: str | None = None, model: str | No
     Повертає пару: вартість у доларах (або `None`, якщо її не визначити)
     і ознаку «це оцінка, а не розрахунок за фактичним `usage`».
     """
-    raise NotImplementedError("estimate ще не реалізовано")
+    if provider == "mock" and not MOCK_BILLABLE:
+        return 0.0, False
+
+    def token_count(value: str | None) -> int:
+        if not value:
+            return 0
+        # A deliberately conservative, provider-independent approximation.
+        # Actual provider usage always takes precedence when available.
+        words = re.findall(r"\w+|[^\w\s]", value, flags=re.UNICODE)
+        return max(1, round(len(words) * 1.35))
+
+    estimated = usage is None
+    if usage is not None:
+        input_tokens = int(usage.get("prompt_tokens", usage.get("input_tokens", 0)) or 0)
+        output_tokens = int(usage.get("completion_tokens", usage.get("output_tokens", 0)) or 0)
+        details = usage.get("prompt_tokens_details") or usage.get("input_tokens_details") or {}
+        cached_tokens = int(details.get("cached_tokens", 0) or 0)
+        cached_tokens = min(cached_tokens, input_tokens)
+        regular_input = max(0, input_tokens - cached_tokens)
+    else:
+        input_tokens = max(token_count(prompt_text), (len(prompt_text or "") + 1) // 2)
+        output_tokens = token_count(text)
+        cached_tokens = 0
+        regular_input = input_tokens
+
+    amount = (
+        regular_input * PRICE_INPUT
+        + cached_tokens * PRICE_CACHED_INPUT
+        + output_tokens * PRICE_OUTPUT
+    ) / 1_000_000
+    return round(amount, 9), estimated
