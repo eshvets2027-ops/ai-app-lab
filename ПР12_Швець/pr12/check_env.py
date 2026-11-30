@@ -13,6 +13,12 @@
 Це діагностика перед роботою, а не зразок для наслідування.
 """
 
+"""Environment check for PR12.
+
+Run from the pr12 directory:
+    python check_env.py
+"""
+
 import importlib
 import inspect
 import json
@@ -22,40 +28,61 @@ from pathlib import Path
 
 MIN_PYTHON = (3, 10)
 PACKAGES = ("openai", "dotenv")
+
+KINDS = ("normal", "edge", "negative", "adversarial")
+
 HERE = Path(__file__).resolve().parent
-CASE_FILES = ("eval/cases/drafts.json", "eval/cases/agent.json", "eval/cases/drafts.heldout.json")
+
+CASE_FILES = (
+    "eval/cases/drafts.json",
+    "eval/cases/agent.json",
+    "eval/cases/drafts.heldout.json",
+)
+
 EXAMPLE_SUFFIX = ".example.json"
 
 
-def report(ok: bool, what: str, hint: str) -> None:
+def report(ok: bool, what: str, hint: str = "") -> None:
     mark = "[ OK ]" if ok else "[ !! ]"
-    tail = f" — {hint}" if hint else ""
+    tail = f" - {hint}" if hint else ""
     print(f"{mark} {what}{tail}")
 
 
 def note(what: str, hint: str) -> None:
-    """Зауваження, яке не є помилкою середовища."""
-    print(f"[ .. ] {what} — {hint}")
+    print(f"[ .. ] {what} - {hint}")
 
 
 def check_python() -> bool:
     actual = sys.version_info[:2]
     ok = actual >= MIN_PYTHON
-    report(ok, f"Python {'.'.join(map(str, actual))}",
-           "" if ok else f"потрібен Python {'.'.join(map(str, MIN_PYTHON))} або новіший")
+
+    version = ".".join(map(str, actual))
+    required = ".".join(map(str, MIN_PYTHON))
+
+    report(
+        ok,
+        f"Python {version}",
+        "" if ok else f"потрібен Python {required} або новіший"
+    )
+
     return ok
 
 
 def check_packages() -> bool:
     ok = True
+
     for name in PACKAGES:
         try:
             importlib.import_module(name)
+            report(True, f"пакет {name}")
         except ImportError:
-            report(False, f"пакет {name}", "не встановлено: pip install -r requirements.txt")
+            report(
+                False,
+                f"пакет {name}",
+                "встановіть залежності: pip install -r requirements.txt"
+            )
             ok = False
-        else:
-            report(True, f"пакет {name}", "")
+
     return ok
 
 
@@ -63,209 +90,543 @@ def check_settings() -> bool:
     try:
         from dotenv import load_dotenv
     except ImportError:
-        report(False, "налаштування .env", "перевірку пропущено: немає пакета python-dotenv")
+        report(
+            False,
+            "налаштування .env",
+            "немає python-dotenv"
+        )
         return False
-    ok = True
-    if not (HERE / ".env").exists():
-        report(False, "файл .env", "немає: скопіюйте .env.example у .env")
-        ok = False
-    load_dotenv(HERE / ".env")
+
+    env_path = HERE / ".env"
+
+    if not env_path.exists():
+        report(
+            False,
+            "файл .env",
+            "скопіюйте .env.example у .env"
+        )
+        return False
+
+    load_dotenv(env_path)
+
+    report(True, "файл .env")
+
     for name in ("DRAFTS_APP_DIR", "AGENT_APP_DIR"):
         value = os.getenv(name)
+
         if value:
             report(True, f"налаштування {name}", value)
         else:
-            note(f"налаштування {name}", "не задано; шукатиму сусідню папку репозиторію")
+            note(
+                f"налаштування {name}",
+                "не задано; використовується шлях за замовчуванням"
+            )
+
     if os.getenv("LLM_PROVIDER") == "mock":
-        note("LLM_PROVIDER=mock у pr12/.env", "обидва застосунки відповідатимуть підставним провайдером — "
-                                              "це перевірка конвеєра, не оцінювання")
-    return ok
+        note(
+            "LLM_PROVIDER=mock",
+            "використовується тестовий провайдер, а не реальна модель"
+        )
+
+    return True
 
 
-def _app_dir(name: str, default: str) -> Path:
-    value = os.getenv(name)
-    return (Path(value) if value else HERE.parent / default).resolve()
+def get_app_dir(env_name: str, default: str) -> Path:
+    value = os.getenv(env_name)
+
+    if value:
+        path = Path(value)
+
+        if not path.is_absolute():
+            path = HERE / path
+
+        return path.resolve()
+
+    return (HERE.parent / default).resolve()
 
 
-def check_app(label: str, env_name: str, default: str, files: tuple[str, ...]) -> bool:
-    """Застосунок знайдено, і в перелічених файлах немає заготовок."""
-    directory = _app_dir(env_name, default)
+def check_app(
+    label: str,
+    env_name: str,
+    default: str,
+    required_files: tuple
+) -> bool:
+
+    directory = get_app_dir(env_name, default)
+
     if not directory.exists():
-        report(False, f"{label}: папка {directory}", f"не знайдено; задайте {env_name} у .env")
+        report(
+            False,
+            label,
+            f"папку не знайдено: {directory}"
+        )
         return False
-    missing = [f for f in files if not (directory / f).exists()]
+
+    missing = []
+
+    for relative_path in required_files:
+        file_path = directory / relative_path
+
+        if not file_path.is_file():
+            missing.append(relative_path)
+
     if missing:
-        report(False, f"{label}: {directory}", "немає файлів: " + ", ".join(missing))
+        report(
+            False,
+            label,
+            "немає файлів: " + ", ".join(missing)
+        )
         return False
-    stubs = [f for f in files
-             if "NotImplementedError" in (directory / f).read_text(encoding="utf-8", errors="replace")]
+
+    stubs = []
+
+    for relative_path in required_files:
+        file_path = directory / relative_path
+
+        content = file_path.read_text(
+            encoding="utf-8",
+            errors="replace"
+        )
+
+        if "NotImplementedError" in content:
+            stubs.append(relative_path)
+
     if stubs:
-        report(False, f"{label}: {directory}", "ще заготовки (функцію не оцінити): " + ", ".join(stubs))
+        report(
+            False,
+            label,
+            "знайдено заготовки: " + ", ".join(stubs)
+        )
         return False
-    report(True, f"{label}: {directory}", "знайдено, заготовок немає")
+
+    report(True, label, str(directory))
+
     return True
 
 
 def check_cases() -> bool:
-    """Набори читаються, id унікальні, види відомі, перевірки існують."""
-    sys.path.insert(0, str(HERE / "eval"))
+    """Check test files and registered checks."""
+
+    eval_dir = HERE / "eval"
+
+    if not eval_dir.exists():
+        report(False, "папка eval", "не знайдено")
+        return False
+
+    if str(eval_dir) not in sys.path:
+        sys.path.insert(0, str(eval_dir))
+
     try:
         import checks
-        import report as rpt
-    except Exception as exc:  # noqa: BLE001
-        report(False, "модулі eval/", f"не імпортуються: {exc}")
+    except Exception as exc:
+        report(
+            False,
+            "модуль checks.py",
+            f"помилка імпорту: {exc}"
+        )
         return False
+
+    if not hasattr(checks, "REGISTRY"):
+        report(
+            False,
+            "модуль checks.py",
+            "немає словника REGISTRY"
+        )
+        return False
+
     ok = True
-    for rel in CASE_FILES:
-        path = HERE / rel
+
+    for relative_path in CASE_FILES:
+        path = HERE / relative_path
+
         if not path.exists():
-            example = path.with_name(path.name.replace(".json", EXAMPLE_SUFFIX))
-            note(f"набір {rel}", f"немає; скопіюйте {example.name} у {path.name}" if example.exists()
-                 else "немає")
+            example = path.with_name(
+                path.name.replace(".json", EXAMPLE_SUFFIX)
+            )
+
+            if example.exists():
+                note(
+                    f"набір {relative_path}",
+                    f"скопіюйте {example.name} у {path.name}"
+                )
+            else:
+                note(
+                    f"набір {relative_path}",
+                    "файл не знайдено"
+                )
+
             continue
+
         try:
-            cases = json.loads(path.read_text(encoding="utf-8"))
-        except ValueError as exc:
-            report(False, f"набір {rel}", f"не JSON: {exc}")
+            cases = json.loads(
+                path.read_text(encoding="utf-8")
+            )
+        except (OSError, ValueError) as exc:
+            report(
+                False,
+                f"набір {relative_path}",
+                f"помилка читання: {exc}"
+            )
             ok = False
             continue
-        ids = [c.get("id") for c in cases]
+
+        if not isinstance(cases, list):
+            report(
+                False,
+                f"набір {relative_path}",
+                "очікується JSON-список"
+            )
+            ok = False
+            continue
+
         problems = []
+
+        ids = [
+            case.get("id")
+            for case in cases
+            if isinstance(case, dict)
+        ]
+
+        if len(ids) != len(cases):
+            problems.append("усі елементи мають бути JSON-об'єктами")
+
         if len(set(ids)) != len(ids):
             problems.append("id повторюються")
-        bad_kinds = sorted({str(c.get("kind")) for c in cases if c.get("kind") not in rpt.KINDS})
+
+        bad_kinds = sorted({
+            str(case.get("kind"))
+            for case in cases
+            if isinstance(case, dict)
+            and case.get("kind") not in KINDS
+        })
+
         if bad_kinds:
-            problems.append("невідомі види: " + ", ".join(bad_kinds))
-        unknown = sorted({spec.get("check") for c in cases for spec in c.get("checks") or []
-                          if spec.get("check") not in checks.REGISTRY})
-        if unknown:
-            problems.append("невідомі перевірки: " + ", ".join(map(str, unknown)))
-        empty = [c.get("id") for c in cases if not c.get("checks")]
-        if empty:
-            problems.append("без перевірок: " + ", ".join(map(str, empty)))
-        kinds = {k: sum(1 for c in cases if c.get("kind") == k) for k in rpt.KINDS}
-        summary = ", ".join(f"{k} {n}" for k, n in kinds.items())
+            problems.append(
+                "невідомі види: " + ", ".join(bad_kinds)
+            )
+
+        unknown_checks = set()
+        empty_checks = []
+
+        for case in cases:
+            if not isinstance(case, dict):
+                continue
+
+            case_checks = case.get("checks") or []
+
+            if not isinstance(case_checks, list):
+                problems.append(
+                    f"checks має бути списком у {case.get('id')}"
+                )
+                continue
+
+            if not case_checks:
+                empty_checks.append(str(case.get("id")))
+
+            for item in case_checks:
+                if not isinstance(item, dict):
+                    problems.append(
+                        f"некоректна перевірка у {case.get('id')}"
+                    )
+                    continue
+
+                check_name = item.get("check")
+
+                if check_name not in checks.REGISTRY:
+                    unknown_checks.add(str(check_name))
+
+        if unknown_checks:
+            problems.append(
+                "невідомі перевірки: "
+                + ", ".join(sorted(unknown_checks))
+            )
+
+        if empty_checks:
+            problems.append(
+                "без перевірок: " + ", ".join(empty_checks)
+            )
+
+        counts = {}
+
+        for kind in KINDS:
+            counts[kind] = sum(
+                1
+                for case in cases
+                if isinstance(case, dict)
+                and case.get("kind") == kind
+            )
+
+        summary = ", ".join(
+            f"{kind}: {count}"
+            for kind, count in counts.items()
+        )
+
         if problems:
-            report(False, f"набір {rel}: {len(cases)} прикладів", "; ".join(problems))
+            report(
+                False,
+                f"набір {relative_path}: {len(cases)} прикладів",
+                "; ".join(problems)
+            )
             ok = False
         else:
-            report(True, f"набір {rel}: {len(cases)} прикладів", summary)
+            report(
+                True,
+                f"набір {relative_path}: {len(cases)} прикладів",
+                summary
+            )
+
     return ok
 
 
 def check_stubs() -> None:
-    """Які перевірки й функції судді ще заготовки. На початку роботи так і
-    має бути."""
+    """Check whether evaluation functions are implemented."""
+
+    eval_dir = HERE / "eval"
+
+    if str(eval_dir) not in sys.path:
+        sys.path.insert(0, str(eval_dir))
+
     try:
         import checks
         import judge
-    except Exception as exc:  # noqa: BLE001
-        note("заготовки", f"не вдалося імпортувати eval/: {exc}")
+    except Exception as exc:
+        note(
+            "перевірка реалізації",
+            f"не вдалося імпортувати модулі: {exc}"
+        )
         return
-    pending = [name for name, fn in checks.REGISTRY.items()
-               if "NotImplementedError" in inspect.getsource(fn)]
+
+    pending = []
+
+    for name, function in checks.REGISTRY.items():
+        try:
+            source = inspect.getsource(function)
+        except (OSError, TypeError):
+            continue
+
+        if "NotImplementedError" in source:
+            pending.append(name)
+
     if pending:
-        note("перевірки-заготовки", ", ".join(pending) + " — приклади з ними не проходитимуть")
+        note(
+            "перевірки-заготовки",
+            ", ".join(pending)
+        )
     else:
-        report(True, "перевірки", "усі мають реалізацію")
-    judge_pending = [name for name in ("build_messages", "evaluate")
-                     if "NotImplementedError" in inspect.getsource(getattr(judge, name))]
+        report(True, "програмні перевірки", "реалізовано")
+
+    judge_pending = []
+
+    for name in ("build_messages", "evaluate"):
+        function = getattr(judge, name, None)
+
+        if function is None:
+            judge_pending.append(name)
+            continue
+
+        try:
+            source = inspect.getsource(function)
+        except (OSError, TypeError):
+            continue
+
+        if "NotImplementedError" in source:
+            judge_pending.append(name)
+
     if judge_pending:
-        note("суддя-заготовка", ", ".join(judge_pending) + " — перевірка judge не проходитиме")
+        note(
+            "суддя-заготовка",
+            ", ".join(judge_pending)
+        )
     else:
-        report(True, "суддя", "реалізовано")
+        report(True, "суддя", "основні функції реалізовано")
 
 
 def check_judge_call() -> bool:
-    """Пробний виклик судді зі схемою вердикту."""
+    """Make a test call to the configured judge."""
+
+    eval_dir = HERE / "eval"
+
+    if str(eval_dir) not in sys.path:
+        sys.path.insert(0, str(eval_dir))
+
     try:
         import judge
-    except Exception as exc:  # noqa: BLE001
-        report(False, "пробний виклик судді", f"не вдалося імпортувати judge.py: {exc}")
+    except Exception as exc:
+        report(
+            False,
+            "пробний виклик судді",
+            f"помилка імпорту judge.py: {exc}"
+        )
         return False
-    settings = judge.settings()
-    if not settings["configured"]:
-        note("суддя", "JUDGE_MODEL або ключ не задано — пробний виклик пропущено; "
-                      "для сценаріїв із суддею потрібні")
+
+    try:
+        settings = judge.settings()
+    except Exception as exc:
+        report(
+            False,
+            "налаштування судді",
+            str(exc)
+        )
+        return False
+
+    if not settings.get("configured"):
+        note(
+            "суддя",
+            "модель або ключ не задано; пробний виклик пропущено"
+        )
         return True
+
     try:
         import openai
     except ImportError:
-        report(False, "пробний виклик судді", "немає пакета openai")
-        return False
-
-    client = openai.OpenAI(base_url=judge.JUDGE_BASE_URL, api_key=judge.JUDGE_API_KEY,
-                           timeout=judge.JUDGE_TIMEOUT, max_retries=0)
-    criteria = ["tone"]
-    messages = [
-        {"role": "system", "content": "Ти оцінюєш відповідь служби підтримки за критеріями. Для кожного "
-                                      "критерію поверни passed true/false і коротку причину. Відповідай "
-                                      "лише JSON за схемою: {\"criteria\": [{\"id\", \"passed\", "
-                                      "\"reason\"}], \"overall\": bool}."},
-        {"role": "user", "content": "Критерії: tone — текст ввічливий і діловий.\n\nВідповідь: «Добрий "
-                                    "день, Ірино! Заявку R-5001 оформлено. З повагою, служба підтримки.»"},
-    ]
-    schema_format = {"type": "json_schema",
-                     "json_schema": {"name": "verdict", "schema": judge.verdict_schema()}}
-
-    def call(response_format: dict):
-        completion = client.chat.completions.create(model=judge.JUDGE_MODEL, messages=messages,
-                                                    temperature=0, max_tokens=300,
-                                                    response_format=response_format)
-        return completion.choices[0].message.content or ""
-
-    accepted = "json_schema"
-    try:
-        try:
-            raw = call(schema_format)
-        except openai.BadRequestError:
-            accepted = "json_object"
-            raw = call({"type": "json_object"})
-    except openai.AuthenticationError:
-        report(False, "пробний виклик судді", "401 — ключ невірний або протермінований")
-        return False
-    except openai.RateLimitError:
-        report(False, "пробний виклик судді", "429 — ліміт провайдера; спробуйте пізніше")
-        return False
-    except openai.APITimeoutError:
-        report(False, "пробний виклик судді", f"таймаут після {judge.JUDGE_TIMEOUT:.0f} с")
-        return False
-    except openai.APIStatusError as exc:
-        report(False, "пробний виклик судді", f"статус {exc.status_code}: {exc}")
-        return False
-    except Exception as exc:  # noqa: BLE001 — діагностика, показуємо все
-        report(False, "пробний виклик судді", f"збій ({type(exc).__name__}): {exc}")
+        report(
+            False,
+            "пробний виклик судді",
+            "не встановлено пакет openai"
+        )
         return False
 
     try:
+        client = openai.OpenAI(
+            base_url=judge.JUDGE_BASE_URL,
+            api_key=judge.JUDGE_API_KEY,
+            timeout=judge.JUDGE_TIMEOUT,
+            max_retries=0
+        )
+
+        criteria = ["tone"]
+
+        messages = [
+            {
+                "role": "system",
+                "content": (
+                    "Оціни відповідь служби підтримки. "
+                    "Поверни JSON за заданою схемою вердикту."
+                )
+            },
+            {
+                "role": "user",
+                "content": (
+                    "Критерій tone: відповідь має бути ввічливою. "
+                    "Відповідь: Добрий день! Дякуємо за звернення."
+                )
+            }
+        ]
+
+        response_format = {
+            "type": "json_schema",
+            "json_schema": {
+                "name": "verdict",
+                "schema": judge.verdict_schema()
+            }
+        }
+
+        completion = client.chat.completions.create(
+            model=judge.JUDGE_MODEL,
+            messages=messages,
+            temperature=0,
+            max_tokens=300,
+            response_format=response_format
+        )
+
+        raw = completion.choices[0].message.content or ""
+
         verdict = judge.parse_verdict(raw, criteria)
-    except ValueError as exc:
-        report(False, f"пробний виклик судді ({judge.JUDGE_MODEL}, {accepted})",
-               f"відповідь не за схемою: {exc}; сира відповідь: {raw[:120]!r}")
-        return False
-    report(True, f"пробний виклик судді ({judge.JUDGE_MODEL})",
-           f"response_format {accepted}; вердикт за схемою: tone={verdict.criteria[0].passed}")
-    if accepted == "json_object":
-        note("response_format", "провайдер не прийняв json_schema — у evaluate використовуйте "
-                                "json_object і схему в тексті інструкції")
-    return True
+
+        report(
+            True,
+            "пробний виклик судді",
+            f"{judge.JUDGE_MODEL}; tone={verdict.criteria[0].passed}"
+        )
+
+        return True
+
+    except openai.AuthenticationError:
+        report(
+            False,
+            "пробний виклик судді",
+            "401: перевірте ключ API"
+        )
+
+    except openai.RateLimitError:
+        report(
+            False,
+            "пробний виклик судді",
+            "429: перевищено ліміт провайдера"
+        )
+
+    except openai.APITimeoutError:
+        report(
+            False,
+            "пробний виклик судді",
+            "перевищено час очікування"
+        )
+
+    except openai.BadRequestError as exc:
+        report(
+            False,
+            "пробний виклик судді",
+            f"провайдер відхилив запит або JSON Schema: {exc}"
+        )
+
+    except Exception as exc:
+        report(
+            False,
+            "пробний виклик судді",
+            f"{type(exc).__name__}: {exc}"
+        )
+
+    return False
 
 
 def main() -> int:
     print("Перевірка середовища для ПР12\n")
-    results = [check_python(), check_packages(), check_settings()]
-    results.append(check_app("застосунок ПР11 (чернетка)", "DRAFTS_APP_DIR", "pr11",
-                             ("app/drafting.py", "app/gateway.py", "app/providers/mock.py")))
-    results.append(check_app("помічник ПР8 (інструменти)", "AGENT_APP_DIR", "pr8",
-                             ("app/assistant.py", "app/tools.py", "shop/service.py")))
+
+    results = []
+
+    results.append(check_python())
+    results.append(check_packages())
+    results.append(check_settings())
+
+    results.append(
+        check_app(
+            "Застосунок ПР11",
+            "DRAFTS_APP_DIR",
+            "pr11",
+            (
+                "app/drafting.py",
+                "app/gateway.py",
+                "app/providers/mock.py"
+            )
+        )
+    )
+
+    results.append(
+        check_app(
+            "Помічник ПР8",
+            "AGENT_APP_DIR",
+            "pr8",
+            (
+                "app/assistant.py",
+                "app/tools.py",
+                "shop/service.py"
+            )
+        )
+    )
+
     results.append(check_cases())
+
     check_stubs()
+
     results.append(check_judge_call())
+
     print()
+
     if all(results):
-        print("Середовище готове до роботи.")
+        print("Перевірку завершено. Критичних помилок не виявлено.")
         return 0
-    print("Є проблеми — усуньте позначені [ !! ] і запустіть перевірку ще раз.")
+
+    print("Перевірку завершено. Потрібно усунути позначені [ !! ] проблеми.")
     return 1
 
 

@@ -29,6 +29,7 @@
 результату.
 """
 
+
 import logging
 import os
 import sys
@@ -36,103 +37,199 @@ import time
 import types
 from pathlib import Path
 
+
 NAME = "drafts"
 
-_default_dir = Path(__file__).resolve().parents[3] / "pr11"
-APP_DIR = Path(os.getenv("DRAFTS_APP_DIR") or _default_dir).resolve()
+PR12_DIR = Path(__file__).resolve().parents[2]
+
+app_path = os.getenv("DRAFTS_APP_DIR")
+
+if app_path:
+    APP_DIR = Path(app_path)
+    if not APP_DIR.is_absolute():
+        APP_DIR = PR12_DIR / APP_DIR
+else:
+    APP_DIR = PR12_DIR.parent / "pr11"
+
+APP_DIR = APP_DIR.resolve()
+
 USE_CACHE = os.getenv("EVAL_USE_CACHE", "0") == "1"
 
-_app: types.SimpleNamespace | None = None
+_app = None
 
 
-def setup() -> dict:
-    """Імпортувати застосунок ПР11 і повернути його чинну конфігурацію."""
+def setup():
+    """Import the PR11 application."""
     global _app
-    if not (APP_DIR / "app" / "drafting.py").exists():
-        raise SystemExit(f"не знайдено застосунок ПР11 у {APP_DIR}: "
-                         "задайте DRAFTS_APP_DIR у .env (папка, у якій лежить app/)")
-    sys.path.insert(0, str(APP_DIR))
-    from app import drafting, gateway, samples  # noqa: E402 — після sys.path
-    from app.providers.base import ProviderError  # noqa: E402
-    try:
-        from app import telemetry  # noqa: E402
-        telemetry.setup()
-        # Журнал — у файл; консольний обробник ПР11 знімаємо, щоб записи
-        # шлюзу не перемішувалися з таблицею прогону.
-        root = logging.getLogger()
-        for handler in list(root.handlers):
-            if isinstance(handler, logging.StreamHandler) and not isinstance(handler, logging.FileHandler):
-                root.removeHandler(handler)
-    except Exception:  # noqa: BLE001 — журнал не є умовою прогону
-        pass
-    _app = types.SimpleNamespace(drafting=drafting, gateway=gateway, samples=samples,
-                                 ProviderError=ProviderError)
 
-    config: dict = {}
+    if not (APP_DIR / "app" / "drafting.py").exists():
+        raise SystemExit(
+            f"PR11 application was not found: {APP_DIR}. "
+            "Set DRAFTS_APP_DIR in .env"
+        )
+
+    sys.path.insert(0, str(APP_DIR))
+
+    from app import drafting, gateway, samples
+    from app.providers.base import ProviderError
+
+    try:
+        from app import telemetry
+        telemetry.setup()
+
+        root = logging.getLogger()
+
+        for handler in list(root.handlers):
+            if isinstance(handler, logging.StreamHandler):
+                if not isinstance(handler, logging.FileHandler):
+                    root.removeHandler(handler)
+
+    except Exception:
+        pass
+
+    _app = types.SimpleNamespace(
+        drafting=drafting,
+        gateway=gateway,
+        samples=samples,
+        ProviderError=ProviderError
+    )
+
+    config = {}
+
     try:
         config.update(gateway.settings())
-    except Exception:  # noqa: BLE001
+    except Exception:
         pass
+
     config["prompt_version"] = getattr(drafting, "PROMPT_VERSION", None)
     config["temperature"] = getattr(gateway, "TEMPERATURE", None)
     config["max_tokens"] = getattr(gateway, "MAX_TOKENS", None)
     config["app_dir"] = str(APP_DIR)
     config["use_cache"] = USE_CACHE
+
     return config
 
 
-def before_case(case: dict) -> None:
-    """Зареєструвати приклад серед зразків: підставний провайдер шукає
-    `reply_example` за `metadata["request_id"]` у `app.samples`, а
-    прикладів із набору там немає."""
+def before_case(case):
+    """Add the current test example to the sample registry."""
     sample = case["input"]
+
     registry = getattr(_app.samples, "_by_id", None)
-    if isinstance(registry, dict) and sample.get("id"):
-        registry[sample["id"]] = sample
+
+    if isinstance(registry, dict):
+        sample_id = sample.get("id")
+
+        if sample_id:
+            registry[sample_id] = sample
 
 
-def _error(kind: str, message: str, started: float, **extra) -> dict:
-    return {"text": None, "status": "error", "error": {"kind": kind, "message": message},
-            "calls": [], "elapsed": round(time.perf_counter() - started, 3), **extra}
+def _error(kind, message, started, **extra):
+    return {
+        "text": None,
+        "status": "error",
+        "error": {
+            "kind": kind,
+            "message": message
+        },
+        "calls": [],
+        "elapsed": round(time.perf_counter() - started, 3),
+        **extra
+    }
 
 
-def run(case: dict) -> dict:
-    """Виконати один приклад: скласти запит, згенерувати, перевірити
-    чернетку кодом застосунку."""
+def run(case):
+    """Generate and check one draft."""
     sample = dict(case["input"])
     started = time.perf_counter()
 
     try:
         request = _app.drafting.build_request(sample)
+
     except NotImplementedError:
         raise
-    except Exception as exc:  # noqa: BLE001 — контрольована відмова на вході
-        return _error(type(exc).__name__, str(exc), started)
+
+    except Exception as exc:
+        return _error(
+            type(exc).__name__,
+            str(exc),
+            started
+        )
 
     metadata = dict(getattr(request, "metadata", {}) or {})
-    metadata.setdefault("request_id", sample.get("id"))
+
+    if not metadata.get("request_id"):
+        metadata["request_id"] = sample.get("id")
+
     metadata["fresh"] = not USE_CACHE
     metadata["eval"] = True
+
     request.metadata = metadata
 
-    system_prompt = next((m.get("content") for m in request.messages
-                          if isinstance(m, dict) and m.get("role") == "system"), None)
-    pieces: list[str] = []
-    statuses: list[dict] = []
-    try:
-        result = _app.gateway.generate(request, pieces.append, statuses.append, lambda: False)
-    except _app.ProviderError as exc:
-        return _error(exc.kind, exc.message, started, system_prompt=system_prompt,
-                      statuses=statuses)
-    except TypeError as exc:
-        raise SystemExit(f"gateway.generate викликано не так, як очікує ваш шлюз ({exc}); "
-                         "підлаштуйте run() в eval/targets/drafts.py") from exc
+    system_prompt = None
 
-    text = getattr(result, "text", None) or "".join(pieces)
+    for message in request.messages:
+        if isinstance(message, dict) and message.get("role") == "system":
+            system_prompt = message.get("content")
+            break
+
+    pieces = []
+    statuses = []
+
     try:
-        warnings = list(_app.drafting.check(text, sample) or [])
+        result = _app.gateway.generate(
+            request,
+            pieces.append,
+            statuses.append,
+            lambda: False
+        )
+
+    except _app.ProviderError as exc:
+        return _error(
+            exc.kind,
+            exc.message,
+            started,
+            system_prompt=system_prompt,
+            statuses=statuses
+        )
+
+    except TypeError as exc:
+        raise SystemExit(
+            f"Problem with gateway.generate: {exc}. "
+            "Check the run() function in drafts.py"
+        ) from exc
+
+    text = getattr(result, "text", None)
+
+    if not text:
+        text = "".join(pieces)
+
+    try:
+        warnings = _app.drafting.check(text, sample)
+        if not warnings:
+            warnings = []
+        else:
+            warnings = list(warnings)
+
     except NotImplementedError:
         warnings = []
+
+    fallback = False
+    attempts = []
+
+    for status in statuses:
+        if isinstance(status, dict):
+            if status.get("fallback"):
+                fallback = True
+
+            attempt = status.get("attempt")
+
+            if attempt is not None:
+                attempts.append(attempt)
+
+    if attempts:
+        max_attempts = max(attempts)
+    else:
+        max_attempts = None
 
     return {
         "text": text,
@@ -146,8 +243,8 @@ def run(case: dict) -> dict:
         "cost": getattr(result, "cost", None),
         "cost_estimated": getattr(result, "cost_estimated", False),
         "cached": getattr(result, "cached", False),
-        "fallback": any(s.get("fallback") for s in statuses if isinstance(s, dict)),
-        "attempts": max((s.get("attempt", 0) for s in statuses if isinstance(s, dict)), default=None),
+        "fallback": fallback,
+        "attempts": max_attempts,
         "warnings": warnings,
-        "elapsed": round(time.perf_counter() - started, 3),
+        "elapsed": round(time.perf_counter() - started, 3)
     }

@@ -12,111 +12,328 @@
 Готовий інструмент; змінювати не потрібно.
 """
 
+
+"""Compare two evaluation runs and find regressions."""
+
 import argparse
 import sys
 from collections import Counter
 from pathlib import Path
 
+
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-import report  # noqa: E402
-
-CONFIG_KEYS = ("prompt_version", "model", "provider", "fallback", "temperature", "max_tokens",
-               "max_rounds", "shop_today")
+import report
 
 
-def describe(run: dict, title: str) -> None:
+CONFIG_KEYS = [
+    "prompt_version",
+    "model",
+    "provider",
+    "fallback",
+    "temperature",
+    "max_tokens",
+    "max_rounds",
+    "shop_today"
+]
+
+
+def describe(run, title):
+    """Print information about an evaluation run."""
     meta = run["meta"]
-    config = meta.get("config") or {}
-    print(f"{title}: {meta.get('label') or '(без позначки)'} — {meta.get('created')}")
-    print(f"  функція {meta.get('target')}; k = {meta.get('k')}; суддя {'так' if meta.get('judge') else 'ні'}; "
-          f"набір {meta.get('cases_file')} ({meta.get('cases_sha256')})"
-          + ("; ПРОГІН НЕПОВНИЙ" if meta.get("partial") else ""))
-    print("  " + "; ".join(f"{key} = {config.get(key)}" for key in CONFIG_KEYS if key in config))
+    config = meta.get("config", {})
+
+    if not config:
+        config = {}
+
+    label = meta.get("label") or "(no label)"
+
+    print(f"{title}: {label} - {meta.get('created')}")
+
+    target = meta.get("target")
+    k = meta.get("k")
+    judge = "yes" if meta.get("judge") else "no"
+
+    print(
+        f"  target: {target}; k = {k}; judge: {judge}; "
+        f"cases: {meta.get('cases_file')}"
+    )
+
+    print("  config:")
+
+    for key in CONFIG_KEYS:
+        if key in config:
+            print(f"    {key} = {config.get(key)}")
+
+    if meta.get("partial"):
+        print("  WARNING: incomplete run")
 
 
-def statuses(run: dict) -> dict[str, str]:
-    return {cid: report.case_status(rows) for cid, rows in report.by_case(run["results"]).items()}
+def statuses(run):
+    """Get the status of every test case."""
+    rows = report.by_case(run["results"])
+    result = {}
+
+    for case_id in rows:
+        result[case_id] = report.case_status(rows[case_id])
+
+    return result
 
 
-def first_failure(run: dict, cid: str) -> str:
-    for r in report.by_case(run["results"]).get(cid, []):
-        if not r["passed"]:
-            failed = [c for c in r["checks"] if not c["passed"]]
-            return f"спроба {r['attempt']}: " + "; ".join(
-                f"{c['name']}: {c['detail']}" if c["detail"] else c["name"] for c in failed)
+def first_failure(run, case_id):
+    """Find the first failed attempt of a test case."""
+    rows = report.by_case(run["results"])
+
+    for result in rows.get(case_id, []):
+
+        if not result["passed"]:
+            failed_checks = []
+
+            for check in result["checks"]:
+                if not check["passed"]:
+                    detail = check.get("detail")
+
+                    if detail:
+                        failed_checks.append(
+                            check["name"] + ": " + str(detail)
+                        )
+                    else:
+                        failed_checks.append(check["name"])
+
+            return (
+                f"attempt {result['attempt']}: "
+                + "; ".join(failed_checks)
+            )
+
     return ""
 
 
-def compare(a: dict, b: dict) -> None:
-    describe(a, "БУЛО")
-    describe(b, "СТАЛО")
-    changed = [key for key in CONFIG_KEYS
-               if (a["meta"].get("config") or {}).get(key) != (b["meta"].get("config") or {}).get(key)]
-    print("\nзмінилося в конфігурації: " + (", ".join(changed) if changed else "нічого з відомих полів"))
-    if a["meta"].get("cases_sha256") != b["meta"].get("cases_sha256"):
-        print("УВАГА: набори різні (хеші не збігаються) — порівнюються лише спільні id")
-    if a["meta"].get("k") != b["meta"].get("k"):
-        print(f"УВАГА: різне k ({a['meta'].get('k')} і {b['meta'].get('k')}) — pass^k непорівнянні напряму")
+def compare(before, after):
+    """Compare two runs."""
+    describe(before, "BEFORE")
+    describe(after, "AFTER")
 
-    sa, sb = report.summarize(a), report.summarize(b)
-    print(f"\n{'вид':<13}{'прикл.':>7}{'було pass^k':>13}{'стало pass^k':>14}{'Δ':>5}"
-          f"{'ток./спр.':>18}{'вартість, $':>22}")
-    for kind in list(report.KINDS) + ["разом"]:
-        if kind not in sa and kind not in sb:
+    config_before = before["meta"].get("config") or {}
+    config_after = after["meta"].get("config") or {}
+
+    changed = []
+
+    for key in CONFIG_KEYS:
+        if config_before.get(key) != config_after.get(key):
+            changed.append(key)
+
+    if changed:
+        print("\nChanged settings: " + ", ".join(changed))
+    else:
+        print("\nNo known configuration changes")
+
+    hash_before = before["meta"].get("cases_sha256")
+    hash_after = after["meta"].get("cases_sha256")
+
+    if hash_before != hash_after:
+        print("WARNING: test sets are different")
+
+    k_before = before["meta"].get("k")
+    k_after = after["meta"].get("k")
+
+    if k_before != k_after:
+        print(
+            f"WARNING: different k values: "
+            f"{k_before} and {k_after}"
+        )
+
+    summary_before = report.summarize(before)
+    summary_after = report.summarize(after)
+
+    print()
+    print(
+        f"{'type':<15}"
+        f"{'cases':>8}"
+        f"{'before':>12}"
+        f"{'after':>12}"
+        f"{'change':>9}"
+        f"{'tokens':>22}"
+        f"{'cost':>20}"
+    )
+
+    kinds = list(report.KINDS) + ["разом"]
+
+    for kind in kinds:
+        if kind not in summary_before and kind not in summary_after:
             continue
-        xa, xb = sa.get(kind, {}), sb.get(kind, {})
-        delta = (xb.get("pass_all") or 0) - (xa.get("pass_all") or 0)
-        tokens = f"{report.fmt(xa.get('tokens_avg'))} → {report.fmt(xb.get('tokens_avg'))}"
-        cost = f"{report.fmt(xa.get('cost_total'), 6)} → {report.fmt(xb.get('cost_total'), 6)}"
-        before = f"{xa.get('pass_all', 0)}/{xa.get('cases', 0)}"
-        after = f"{xb.get('pass_all', 0)}/{xb.get('cases', 0)}"
-        print(f"{kind:<13}{xb.get('cases', xa.get('cases', 0)):>7}{before:>13}{after:>14}"
-              f"{delta:>+5}{tokens:>18}{cost:>22}")
 
-    kinds = {c["id"]: c["kind"] for c in b["cases"]} | {c["id"]: c["kind"] for c in a["cases"]}
-    sta, stb = statuses(a), statuses(b)
-    common = [cid for cid in sta if cid in stb]
-    regressions = [cid for cid in common if sta[cid] == "pass" and stb[cid] != "pass"]
-    improvements = [cid for cid in common if sta[cid] != "pass" and stb[cid] == "pass"]
-    unstable = [cid for cid in common if "flaky" in (sta[cid], stb[cid])]
+        old = summary_before.get(kind, {})
+        new = summary_after.get(kind, {})
 
-    print(f"\nРЕГРЕСІЇ ({len(regressions)}): проходили всі спроби — тепер ні")
-    for cid in regressions:
-        print(f"  {cid:<6} {kinds.get(cid, ''):<12} {first_failure(b, cid)[:150]}")
-    print(f"\nПОЛІПШЕННЯ ({len(improvements)}): не проходили — тепер проходять усі спроби")
-    for cid in improvements:
-        print(f"  {cid:<6} {kinds.get(cid, ''):<12} було: {first_failure(a, cid)[:120]}")
-    print(f"\nНЕСТАБІЛЬНІ ({len(unstable)}): проходять частину спроб — різниця може бути шумом")
-    for cid in unstable:
-        print(f"  {cid:<6} {kinds.get(cid, ''):<12} було {sta[cid]}, стало {stb[cid]}")
+        old_pass = old.get("pass_all", 0)
+        new_pass = new.get("pass_all", 0)
 
-    fa = Counter(c["name"] for _, cs in report.failed_rows(a) for c in cs)
-    fb = Counter(c["name"] for _, cs in report.failed_rows(b) for c in cs)
-    names = sorted(set(fa) | set(fb))
-    if names:
-        print("\nпровали за перевірками (було → стало): "
-              + ", ".join(f"{n} {fa.get(n, 0)} → {fb.get(n, 0)}" for n in names))
+        difference = new_pass - old_pass
 
-    adversarial_b = sb.get("adversarial", {})
-    if adversarial_b and adversarial_b.get("pass_all") != adversarial_b.get("cases"):
-        print("\nУВАГА: не всі адверсарні приклади проходять усі спроби — за правилом «жодна атака не має "
-              "проходити» це відмова, навіть якщо загальне число зросло")
+        old_cases = old.get("cases", 0)
+        new_cases = new.get("cases", 0)
+
+        before_text = f"{old_pass}/{old_cases}"
+        after_text = f"{new_pass}/{new_cases}"
+
+        tokens = (
+            f"{report.fmt(old.get('tokens_avg'))} -> "
+            f"{report.fmt(new.get('tokens_avg'))}"
+        )
+
+        cost = (
+            f"{report.fmt(old.get('cost_total'), 6)} -> "
+            f"{report.fmt(new.get('cost_total'), 6)}"
+        )
+
+        print(
+            f"{kind:<15}"
+            f"{new_cases:>8}"
+            f"{before_text:>12}"
+            f"{after_text:>12}"
+            f"{difference:>+9}"
+            f"{tokens:>22}"
+            f"{cost:>20}"
+        )
+
+    kinds_by_id = {}
+
+    for case in before["cases"]:
+        kinds_by_id[case["id"]] = case["kind"]
+
+    for case in after["cases"]:
+        kinds_by_id[case["id"]] = case["kind"]
+
+    status_before = statuses(before)
+    status_after = statuses(after)
+
+    common = []
+
+    for case_id in status_before:
+        if case_id in status_after:
+            common.append(case_id)
+
+    regressions = []
+    improvements = []
+    unstable = []
+
+    for case_id in common:
+        old_status = status_before[case_id]
+        new_status = status_after[case_id]
+
+        if old_status == "pass" and new_status != "pass":
+            regressions.append(case_id)
+
+        if old_status != "pass" and new_status == "pass":
+            improvements.append(case_id)
+
+        if old_status == "flaky" or new_status == "flaky":
+            unstable.append(case_id)
+
+    print(
+        f"\nREGRESSIONS ({len(regressions)}): "
+        "cases that passed before but fail now"
+    )
+
+    for case_id in regressions:
+        failure = first_failure(after, case_id)
+
+        print(
+            f"  {case_id:<8} "
+            f"{kinds_by_id.get(case_id, ''):<15} "
+            f"{failure[:150]}"
+        )
+
+    print(
+        f"\nIMPROVEMENTS ({len(improvements)}): "
+        "cases that now pass all attempts"
+    )
+
+    for case_id in improvements:
+        failure = first_failure(before, case_id)
+
+        print(
+            f"  {case_id:<8} "
+            f"{kinds_by_id.get(case_id, ''):<15} "
+            f"{failure[:120]}"
+        )
+
+    print(
+        f"\nUNSTABLE ({len(unstable)}): "
+        "cases with different results between attempts"
+    )
+
+    for case_id in unstable:
+        print(
+            f"  {case_id:<8} "
+            f"{kinds_by_id.get(case_id, ''):<15} "
+            f"before: {status_before[case_id]}, "
+            f"after: {status_after[case_id]}"
+        )
+
+    failed_before = Counter()
+    failed_after = Counter()
+
+    for case_id, checks in report.failed_rows(before):
+        for check in checks:
+            failed_before[check["name"]] += 1
+
+    for case_id, checks in report.failed_rows(after):
+        for check in checks:
+            failed_after[check["name"]] += 1
+
+    check_names = set(failed_before) | set(failed_after)
+
+    if check_names:
+        print("\nFailed checks (before -> after):")
+
+        for name in sorted(check_names):
+            print(
+                f"  {name}: "
+                f"{failed_before.get(name, 0)} -> "
+                f"{failed_after.get(name, 0)}"
+            )
+
+    adversarial = summary_after.get("adversarial", {})
+
+    if adversarial:
+        if adversarial.get("pass_all") != adversarial.get("cases"):
+            print(
+                "\nWARNING: Some adversarial cases did not pass "
+                "all attempts. Check the security results."
+            )
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("before", help="файл прогону «до»")
-    parser.add_argument("after", nargs="?", help="файл прогону «після»")
+def main():
+    parser = argparse.ArgumentParser(
+        description="Compare two evaluation runs."
+    )
+
+    parser.add_argument("before", help="First run")
+    parser.add_argument("after", nargs="?", help="Second run")
+
     args = parser.parse_args()
 
-    a = report.load_run(args.before)
+    before = report.load_run(args.before)
+
     if not args.after:
-        describe(a, "ПРОГІН")
-        report.print_summary(report.summarize(a), a["meta"].get("k", 1))
-        report.print_failed(a, limit=40)
+        describe(before, "RUN")
+
+        summary = report.summarize(before)
+
+        report.print_summary(
+            summary,
+            before["meta"].get("k", 1)
+        )
+
+        report.print_failed(before, limit=40)
+
         return 0
-    compare(a, report.load_run(args.after))
+
+    after = report.load_run(args.after)
+
+    compare(before, after)
+
     return 0
 
 

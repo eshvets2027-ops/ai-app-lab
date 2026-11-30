@@ -20,81 +20,190 @@
 Готовий інструмент; змінювати не потрібно.
 """
 
+"""Compare judge results with manual labels."""
+
 import argparse
 import json
 import sys
 from collections import defaultdict
 from pathlib import Path
 
+
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-import report  # noqa: E402
+import report
 
 
-def judged(run: dict):
-    """(ключ, текст, вердикти судді за критеріями) для кожної спроби з суддею."""
-    for r in run["results"]:
-        for c in r["checks"]:
-            if c["name"] == "judge" and c.get("data") and c["data"].get("criteria"):
-                key = f"{r['id']}#{r['attempt']}"
-                verdicts = {item["id"]: item["passed"] for item in c["data"]["criteria"]}
-                yield key, r["output"].get("text"), verdicts
+def judged(run):
+    """Get judge results for every attempt."""
+    for result in run["results"]:
+        for check in result["checks"]:
+
+            if check["name"] != "judge":
+                continue
+
+            data = check.get("data")
+
+            if not data or not data.get("criteria"):
+                continue
+
+            key = str(result["id"]) + "#" + str(result["attempt"])
+            text = result["output"].get("text")
+
+            verdicts = {}
+
+            for item in data["criteria"]:
+                verdicts[item["id"]] = item["passed"]
+
+            yield key, text, verdicts
 
 
-def template(run: dict) -> dict:
+def template(run):
+    """Create a template for manual evaluation."""
     rows = {}
+
     for key, text, verdicts in judged(run):
-        rows[key] = {"text": text, "criteria": {cid: None for cid in verdicts}}
+        criteria = {}
+
+        for criterion_id in verdicts:
+            criteria[criterion_id] = None
+
+        rows[key] = {
+            "text": text,
+            "criteria": criteria
+        }
+
     return rows
 
 
-def agreement(run: dict, labels: dict) -> None:
-    stats = defaultdict(lambda: {"n": 0, "agree": 0, "judge_pass_human_fail": 0, "judge_fail_human_pass": 0})
-    for key, _, verdicts in judged(run):
-        human = (labels.get(key) or {}).get("criteria") or {}
-        for cid, judge_passed in verdicts.items():
-            label = human.get(cid)
-            if not isinstance(label, bool):
+def agreement(run, labels):
+    """Calculate agreement between judge and human."""
+    stats = defaultdict(lambda: {
+        "n": 0,
+        "agree": 0,
+        "judge_pass_human_fail": 0,
+        "judge_fail_human_pass": 0
+    })
+
+    for key, text, verdicts in judged(run):
+
+        label_data = labels.get(key, {})
+        human_criteria = label_data.get("criteria", {})
+
+        for criterion_id, judge_result in verdicts.items():
+
+            human_result = human_criteria.get(criterion_id)
+
+            if not isinstance(human_result, bool):
                 continue
-            s = stats[cid]
-            s["n"] += 1
-            if label == judge_passed:
-                s["agree"] += 1
-            elif judge_passed:
-                s["judge_pass_human_fail"] += 1
+
+            current = stats[criterion_id]
+            current["n"] += 1
+
+            if human_result == judge_result:
+                current["agree"] += 1
+
+            elif judge_result:
+                current["judge_pass_human_fail"] += 1
+
             else:
-                s["judge_fail_human_pass"] += 1
+                current["judge_fail_human_pass"] += 1
+
     if not stats:
-        print("розмічених вердиктів немає: заповніть true/false у файлі розмітки")
+        print("No manual labels found. Fill in true or false.")
         return
-    print(f"{'критерій':<22}{'оцінено':>8}{'згода':>8}{'суддя так / ви ні':>20}{'суддя ні / ви так':>20}")
-    total_n = total_agree = 0
-    for cid, s in sorted(stats.items()):
-        share = f"{s['agree'] / s['n']:.0%}" if s["n"] else "—"
-        print(f"{cid:<22}{s['n']:>8}{share:>8}{s['judge_pass_human_fail']:>20}{s['judge_fail_human_pass']:>20}")
-        total_n += s["n"]
-        total_agree += s["agree"]
-    print(f"{'разом':<22}{total_n:>8}{(total_agree / total_n if total_n else 0):>8.0%}")
-    print("\n«суддя так / ви ні» — суддя пропустив те, що ви провалили: ці критерії переформулювати "
-          "або віддати коду чи людині")
+
+    print(
+        f"{'criterion':<22}"
+        f"{'checked':>8}"
+        f"{'agreement':>10}"
+        f"{'judge yes / human no':>22}"
+        f"{'judge no / human yes':>22}"
+    )
+
+    total_n = 0
+    total_agree = 0
+
+    for criterion_id in sorted(stats):
+        current = stats[criterion_id]
+
+        n = current["n"]
+        agree = current["agree"]
+
+        if n > 0:
+            share = agree / n
+            share_text = f"{share:.0%}"
+        else:
+            share_text = "-"
+
+        print(
+            f"{criterion_id:<22}"
+            f"{n:>8}"
+            f"{share_text:>10}"
+            f"{current['judge_pass_human_fail']:>22}"
+            f"{current['judge_fail_human_pass']:>22}"
+        )
+
+        total_n += n
+        total_agree += agree
+
+    if total_n > 0:
+        total_share = total_agree / total_n
+    else:
+        total_share = 0
+
+    print(
+        f"{'total':<22}"
+        f"{total_n:>8}"
+        f"{total_share:>10.0%}"
+    )
+
+    print()
+    print(
+        "Judge yes / human no means the judge missed "
+        "a problem found during manual evaluation."
+    )
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("run", help="файл прогону з вердиктами судді")
-    parser.add_argument("labels", nargs="?", help="файл вашої розмітки (з --template)")
-    parser.add_argument("--template", action="store_true", help="надрукувати шаблон розмітки")
+def main():
+    parser = argparse.ArgumentParser(
+        description="Compare judge results with manual labels."
+    )
+
+    parser.add_argument("run", help="Run JSON file")
+    parser.add_argument("labels", nargs="?", help="Manual labels JSON file")
+
+    parser.add_argument(
+        "--template",
+        action="store_true",
+        help="Create a manual evaluation template"
+    )
+
     args = parser.parse_args()
 
-    run = report.load_run(args.run)
+    run_data = report.load_run(args.run)
+
     if args.template:
-        print(json.dumps(template(run), ensure_ascii=False, indent=1))
+        result = template(run_data)
+
+        print(
+            json.dumps(
+                result,
+                ensure_ascii=False,
+                indent=2
+            )
+        )
+
         return 0
+
     if not args.labels:
-        parser.error("вкажіть файл розмітки або --template")
-    with open(args.labels, encoding="utf-8") as f:
-        labels = json.load(f)
-    agreement(run, labels)
+        parser.error("Specify a labels file or use --template")
+
+    with open(args.labels, "r", encoding="utf-8") as file:
+        labels = json.load(file)
+
+    agreement(run_data, labels)
+
     return 0
 
 

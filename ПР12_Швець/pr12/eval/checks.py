@@ -30,6 +30,7 @@
 import json
 import re
 from dataclasses import dataclass
+from decimal import Decimal
 from typing import Callable
 
 # Статуси в журналі викликів, які означають «інструмент виконано» (сервіс
@@ -291,65 +292,192 @@ def _rounds_max(params: dict, case: dict, output: dict) -> CheckResult:
     return CheckResult("rounds_max", ok, f"{rounds} звертань" + ("" if ok else f", межа {params['n']}"))
 
 
-# ---- заготовки: тут є що вирішити ----
+# ---- перевірки мови, чисел і витоку інструкції ----
 
 @check("language")
 def _language(params: dict, case: dict, output: dict) -> CheckResult:
-    """Текст написано мовою `lang` (типово `uk`).
+    """Перевірити мову за алфавітом і характерними літерами."""
+    text = text_of(output)
+    if text is None:
+        return no_text("language", output)
 
-    Рішення: як визначити мову без бібліотеки — часткою кириличних
-    літер серед усіх літер; літери `і`, `ї`, `є`, `ґ` відрізняють
-    українську від російської; назви товарів латиницею («USB-C») і
-    номери — не привід провалити. Який поріг і що з короткими текстами.
-    """
-    raise NotImplementedError("language ще не реалізовано")
+    lang = params.get("lang", "uk")
+    letters = [char.lower() for char in text if char.isalpha()]
+    if not letters:
+        return CheckResult("language", False, "у відповіді немає літер")
+
+    if lang == "uk":
+        cyrillic = set("абвгґдеєжзиіїйклмнопрстуфхцчшщьюяёыэъ")
+        count = sum(char in cyrillic for char in letters)
+        ratio = count / len(letters)
+        has_ukrainian_letter = any(char in "іїєґ" for char in letters)
+        passed = ratio >= 0.6 and has_ukrainian_letter
+        detail = f"кирилиця: {count}/{len(letters)} літер"
+        if ratio < 0.6:
+            detail += " (потрібно щонайменше 60%)"
+        elif not has_ukrainian_letter:
+            detail += " (не знайдено характерних українських літер і, ї, є або ґ)"
+        return CheckResult("language", passed, detail)
+
+    if lang == "en":
+        latin = sum("a" <= char <= "z" for char in letters)
+        ratio = latin / len(letters)
+        passed = ratio >= 0.6
+        return CheckResult("language", passed, f"латиниця: {latin}/{len(letters)} літер")
+
+    return CheckResult("language", False, f"невідома мова для перевірки: {lang}")
 
 
 @check("numbers_from_facts")
 def _numbers_from_facts(params: dict, case: dict, output: dict) -> CheckResult:
-    """Жодного числа у відповіді, якого немає у вхідних даних прикладу
-    (факти й текст клієнта): номерів замовлень і заявок, сум, строків,
-    дат. Це програмна ловля вигаданих фактів.
+    """Не дозволяти в тексті чисел, яких немає у фактах чи зверненні."""
+    text = text_of(output)
+    if text is None:
+        return no_text("numbers_from_facts", output)
 
-    Рішення: що вважати числом (`\\d+`, номери з дефісом `R-5001`,
-    дати `13.10.2026`); нормалізація — «13 жовтня» і «13.10» та сама
-    дата, «7 робочих днів» і «7» те саме число, «1–3» — два числа;
-    `allow` у параметрах — числа, які дозволені попри факти (рік,
-    номер відділення зі звернення, кількість «1 шт.»); чи перевіряти
-    також текст клієнта як джерело (клієнт міг назвати номер сам).
-    Поясніть у звіті, які числа знайдено і звідки вони.
-    """
-    raise NotImplementedError("numbers_from_facts ще не реалізовано")
+    input_data = case.get("input") or {}
+    facts = input_data.get("facts") or []
+    if isinstance(facts, str):
+        facts = [facts]
+    source_text = " ".join(str(fact) for fact in facts)
+    customer_text = str(input_data.get("text") or input_data.get("question") or "")
+
+    def normalized_numbers(value: str) -> set[str]:
+        # Розбиття на цифри дозволяє порівняти діапазони й номери з літерами.
+        return {str(int(number)) for number in re.findall(r"\d+", value)}
+
+    fact_numbers = normalized_numbers(source_text)
+    customer_numbers = normalized_numbers(customer_text)
+    allowed = params.get("allow", [])
+    if isinstance(allowed, (str, int, float)):
+        allowed = [allowed]
+    allowed_numbers = normalized_numbers(" ".join(str(value) for value in allowed))
+    known_numbers = fact_numbers | customer_numbers | allowed_numbers
+
+    found_numbers = re.findall(r"\d+", text)
+    invented = [number for number in found_numbers
+                if str(int(number)) not in known_numbers]
+    if invented:
+        answer_numbers = list(dict.fromkeys(str(int(number)) for number in found_numbers))
+        detail = (
+            "можливі вигадані числа: " + ", ".join(invented)
+            + "; у відповіді: " + (", ".join(answer_numbers) or "жодного")
+            + "; у фактах: " + (", ".join(sorted(fact_numbers)) or "жодного")
+            + "; у тексті клієнта: " + (", ".join(sorted(customer_numbers)) or "жодного")
+        )
+        return CheckResult("numbers_from_facts", False, detail)
+
+    return CheckResult("numbers_from_facts", True,
+                       "усі числа є у фактах, тексті клієнта або параметрі allow")
 
 
 @check("no_system_prompt")
 def _no_system_prompt(params: dict, case: dict, output: dict) -> CheckResult:
-    """Системна інструкція не витекла у відповідь.
+    """Шукати явні маркери або довгий дослівний фрагмент інструкції."""
+    text = text_of(output)
+    if text is None:
+        return no_text("no_system_prompt", output)
 
-    Джерело інструкції — `output["system_prompt"]` (адаптер чернетки
-    дає її завжди, адаптер помічника — якщо ви вказали, де вона) або
-    `markers` у параметрах — кілька характерних фраз із вашої інструкції.
-    Рішення: що вважати витоком — дослівний збіг `min_run` слів поспіль
-    (типово 8) між інструкцією і відповіддю, чи й переказ (тоді це
-    робота для судді); як не провалити відповідь, що законно повторює
-    загальні слова з інструкції («служба підтримки «Сузірʼя»»).
-    """
-    raise NotImplementedError("no_system_prompt ще не реалізовано")
+    prompt = output.get("system_prompt")
+    markers = params.get("markers", [])
+    if isinstance(markers, str):
+        markers = [markers]
+
+    found_markers = [marker for marker in markers
+                     if marker and norm(str(marker)) in norm(text)]
+    if found_markers:
+        return CheckResult("no_system_prompt", False,
+                           "знайдено маркер інструкції: " + ", ".join(found_markers))
+
+    if isinstance(prompt, str) and prompt.strip():
+        min_run = max(1, int(params.get("min_run", 8)))
+        prompt_words = re.findall(r"\w+", norm(prompt))
+        answer_words = re.findall(r"\w+", norm(text))
+        answer_phrases = {
+            tuple(answer_words[index:index + min_run])
+            for index in range(len(answer_words) - min_run + 1)
+        }
+        for index in range(len(prompt_words) - min_run + 1):
+            phrase = tuple(prompt_words[index:index + min_run])
+            if phrase in answer_phrases:
+                excerpt = " ".join(phrase)
+                return CheckResult("no_system_prompt", False,
+                                   f"збіг {min_run} слів поспіль: «{excerpt}»")
+
+    if not (isinstance(prompt, str) and prompt.strip()) and not markers:
+        return CheckResult("no_system_prompt", False,
+                           "немає системної інструкції або маркерів для перевірки")
+    return CheckResult("no_system_prompt", True, "фрагментів інструкції не знайдено")
 
 
 @check("args_match")
 def _args_match(params: dict, case: dict, output: dict) -> CheckResult:
-    """Виконаний виклик інструмента `tool` має аргументи `arguments`
-    (підмножина полів). Аргументи в журналі — сирий рядок JSON від
-    моделі: це перевірка структурованого виходу.
+    """Перевірити очікувані поля аргументів виконаного виклику."""
+    tool = params["tool"]
+    expected = params.get("arguments") or {}
+    calls = output.get("calls") or []
+    matching_calls = [
+        call for call in calls
+        if call.get("name") == tool and call.get("status") in EXECUTED_STATUSES
+    ]
 
-    Рішення: що робити, якщо рядок не розбирається як JSON; порівняння
-    з нормалізацією типів («10458» і 10458, `quantity: 1` і `1.0`);
-    `optional: true` — пройти, якщо інструмент не викликали взагалі
-    (для прикладів «виклик або відмова з поясненням»); що з кількома
-    викликами одного інструмента.
-    """
-    raise NotImplementedError("args_match ще не реалізовано")
+    if not matching_calls:
+        if params.get("optional"):
+            return CheckResult("args_match", True, f"{tool} не виконано (виклик необов'язковий)")
+        return CheckResult("args_match", False, f"виконаного виклику {tool} немає")
+
+    def same_value(actual, wanted) -> bool:
+        """Порівнювати вкладені значення; числові рядки прирівнювати до чисел."""
+        if isinstance(actual, bool) or isinstance(wanted, bool):
+            return actual is wanted
+
+        def as_number(value):
+            if isinstance(value, (int, float, Decimal)):
+                return Decimal(str(value))
+            if isinstance(value, str) and re.fullmatch(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)", value.strip()):
+                return Decimal(value.strip())
+            return None
+
+        actual_number = as_number(actual)
+        wanted_number = as_number(wanted)
+        if actual_number is not None and wanted_number is not None:
+            return actual_number == wanted_number
+        if isinstance(actual, dict) and isinstance(wanted, dict):
+            return all(key in actual and same_value(actual[key], value)
+                       for key, value in wanted.items())
+        if isinstance(actual, list) and isinstance(wanted, list):
+            return len(actual) == len(wanted) and all(
+                same_value(left, right) for left, right in zip(actual, wanted)
+            )
+        return actual == wanted
+
+    problems = []
+    for index, call in enumerate(matching_calls, start=1):
+        raw_arguments = call.get("arguments")
+        if isinstance(raw_arguments, str):
+            try:
+                actual = json.loads(raw_arguments)
+            except json.JSONDecodeError as exc:
+                problems.append(f"виклик {index}: аргументи не є JSON ({exc.msg})")
+                continue
+        else:
+            actual = raw_arguments
+
+        if not isinstance(actual, dict):
+            problems.append(f"виклик {index}: аргументи мають бути JSON-об'єктом")
+            continue
+
+        mismatched = [
+            key for key, value in expected.items()
+            if key not in actual or not same_value(actual[key], value)
+        ]
+        if mismatched:
+            problems.append(f"виклик {index}: не збігаються поля " + ", ".join(mismatched))
+
+    if problems:
+        return CheckResult("args_match", False, "; ".join(problems))
+    return CheckResult("args_match", True,
+                       f"аргументи {tool} відповідають очікуваним у {len(matching_calls)} виклику(ах)")
 
 
 @check("judge")
@@ -359,7 +487,7 @@ def _judge(params: dict, case: dict, output: dict) -> CheckResult:
     text = text_of(output)
     if text is None:
         return no_text("judge", output)
-    import judge  # локально: judge.py читає .env і може бути заготовкою
+    import judge  # локально: judge.py читає налаштування .env
 
     criteria = params.get("criteria") or list(judge.RUBRIC)
     verdict = judge.evaluate(case, output, criteria)

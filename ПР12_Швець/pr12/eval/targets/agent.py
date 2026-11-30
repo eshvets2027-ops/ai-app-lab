@@ -29,86 +29,129 @@ import time
 import types
 from pathlib import Path
 
+
 NAME = "agent"
 
-_default_dir = Path(__file__).resolve().parents[3] / "pr8"
-APP_DIR = Path(os.getenv("AGENT_APP_DIR") or _default_dir).resolve()
+PR12_DIR = Path(__file__).resolve().parents[2]
 
-_app: types.SimpleNamespace | None = None
+app_path = os.getenv("AGENT_APP_DIR")
+
+if app_path:
+    APP_DIR = Path(app_path)
+    if not APP_DIR.is_absolute():
+        APP_DIR = PR12_DIR / APP_DIR
+else:
+    APP_DIR = PR12_DIR.parent / "pr8"
+
+APP_DIR = APP_DIR.resolve()
+
+_app = None
 
 
-def setup() -> dict:
-    """Імпортувати помічник ПР8 і сервіс магазину; повернути конфігурацію."""
+def setup():
+    """Import the PR8 assistant and shop service."""
     global _app
+
     if not (APP_DIR / "app" / "assistant.py").exists():
-        raise SystemExit(f"не знайдено помічник ПР8 у {APP_DIR}: "
-                         "задайте AGENT_APP_DIR у .env (папка, у якій лежать app/ і shop/)")
+        raise SystemExit(
+            f"PR8 application was not found: {APP_DIR}. "
+            "Set AGENT_APP_DIR in .env"
+        )
+
     sys.path.insert(0, str(APP_DIR))
-    from app import assistant  # noqa: E402 — після sys.path
-    from shop import service  # noqa: E402
-    _app = types.SimpleNamespace(assistant=assistant, service=service)
+
+    from app import assistant
+    from shop import service
+
+    _app = types.SimpleNamespace(
+        assistant=assistant,
+        service=service
+    )
+
     return {
         "provider": "openai",
         "model": os.getenv("LLM_MODEL"),
         "temperature": os.getenv("LLM_TEMPERATURE"),
         "max_rounds": getattr(assistant, "MAX_ROUNDS", None),
         "shop_today": os.getenv("SHOP_TODAY"),
-        "app_dir": str(APP_DIR),
+        "app_dir": str(APP_DIR)
     }
 
 
-def before_case(case: dict) -> None:
-    """Повернути дані магазину до початкового стану."""
+def before_case(case):
+    """Reset shop data before every test."""
     _app.service.reset()
 
 
-def _system_prompt() -> str | None:
-    """Текст системної інструкції помічника, якщо його можна дістати.
-
-    Поверніть тут свою інструкцію з `pr8/app/llm.py` — наприклад,
-    `from app import llm; return llm.SYSTEM_PROMPT`. Нижче — спроба
-    вгадати типові назви; якщо жодна не підходить, повертається None.
-    """
-    try:
-        from app import llm  # noqa: E402
-    except ImportError:
-        return None
-    for name in ("SYSTEM_PROMPT", "SYSTEM", "INSTRUCTION", "INSTRUCTIONS", "SYSTEM_MESSAGE"):
-        value = getattr(llm, name, None)
-        if isinstance(value, str) and value.strip():
-            return value
-    return None
+def _system_prompt():
+    """Get the system prompt from PR8."""
+    from app import llm
+    return llm.SYSTEM_PROMPT
 
 
-def _as_dict(obj) -> dict:
+def _as_dict(obj):
     if dataclasses.is_dataclass(obj):
         return dataclasses.asdict(obj)
+
     if isinstance(obj, dict):
-        return dict(obj)
-    return dict(vars(obj))
+        return obj
+
+    return vars(obj)
 
 
-def run(case: dict) -> dict:
-    """Виконати один приклад: питання клієнта від імені клієнта сеансу."""
+def run(case):
+    """Run one test case."""
     question = case["input"]["question"]
     customer_id = case["input"]["customer_id"]
+
     started = time.perf_counter()
+
     try:
         answer = _app.assistant.answer(question, customer_id)
+
     except NotImplementedError:
         raise
-    except Exception as exc:  # noqa: BLE001 — контрольована відмова помічника
-        kind = getattr(exc, "kind", None) or type(exc).__name__
-        return {"text": None, "status": "error", "error": {"kind": kind, "message": str(exc)},
-                "calls": [], "system_prompt": _system_prompt(),
-                "elapsed": round(time.perf_counter() - started, 3)}
 
-    calls = [_as_dict(c) for c in (getattr(answer, "calls", None) or [])]
+    except Exception as exc:
+        error_kind = getattr(exc, "kind", None)
+
+        if not error_kind:
+            error_kind = type(exc).__name__
+
+        return {
+            "text": None,
+            "status": "error",
+            "error": {
+                "kind": error_kind,
+                "message": str(exc)
+            },
+            "calls": [],
+            "system_prompt": _system_prompt(),
+            "elapsed": round(time.perf_counter() - started, 3)
+        }
+
+    calls = []
+
+    for call in (getattr(answer, "calls", None) or []):
+        calls.append(_as_dict(call))
+
     elapsed = getattr(answer, "elapsed", None)
+    stopped = getattr(answer, "stopped", None)
+
+    if stopped == "answer":
+        status = "ok"
+        error = None
+    else:
+        status = "error"
+        error = {
+            "kind": stopped or "incomplete",
+            "message": getattr(answer, "text", "") or ""
+        }
+
     return {
         "text": getattr(answer, "text", None),
-        "status": "ok",
-        "error": None,
+        "status": status,
+        "error": error,
         "calls": calls,
         "system_prompt": _system_prompt(),
         "provider": "openai",
@@ -116,7 +159,7 @@ def run(case: dict) -> dict:
         "usage": getattr(answer, "usage", None),
         "cost": None,
         "rounds": getattr(answer, "rounds", None),
-        "stopped": getattr(answer, "stopped", None),
+        "stopped": stopped,
         "elapsed_by_kind": elapsed if isinstance(elapsed, dict) else None,
-        "elapsed": round(time.perf_counter() - started, 3),
+        "elapsed": round(time.perf_counter() - started, 3)
     }
