@@ -1,0 +1,28 @@
+kind = "web"
+previewPath = "/"
+title = "TripAI Mini"
+description = "A Ukrainian-language AI travel planner that creates budget-aware itineraries, estimates trip costs, and generates alternative routes."
+version = "1.0.0"
+id = "artifacts/tripai-mini"
+router = "path"
+
+[[services]]
+name = "web"
+paths = [ "/" ]
+localPort = 18285
+
+[services.development]
+run = "pnpm --filter @workspace/tripai-mini run dev"
+
+[services.production]
+build = [ "pnpm", "--filter", "@workspace/tripai-mini", "run", "build" ]
+serve = "static"
+publicDir = "artifacts/tripai-mini/dist/public"
+
+[[services.production.rewrites]]
+from = "/*"
+to = "/index.html"
+
+[services.env]
+PORT = "18285"
+BASE_PATH = "/"

@@ -1,0 +1,27 @@
+kind = "api"
+previewPath = "/api"
+title = "TripAI FastAPI"
+version = "1.0.0"
+id = "3B4_FFSkEVBkAeYMFRJ2e"
+
+[[services]]
+localPort = 8080
+name = "API Server"
+paths = ["/api"]
+
+[services.development]
+run = "python3 -m uvicorn app.main:app --host 0.0.0.0 --port 8080"
+
+[services.production]
+
+[services.production.build]
+args = ["python3", "-m", "pip", "install", "-r", "requirements.txt"]
+
+[services.production.run]
+args = ["python3", "-m", "uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8080"]
+
+[services.production.run.env]
+PORT = "8080"
+
+[services.production.health.startup]
+path = "/api/health"

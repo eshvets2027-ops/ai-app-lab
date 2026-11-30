@@ -1,0 +1,1 @@
+"""TripAI Mini backend package."""
